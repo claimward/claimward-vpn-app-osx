@@ -96,7 +96,12 @@ and is laid out as:
   providers and whether it is *exclusive*; the person confirms before the server
   is added. A server that does not answer as a Claimward server is told in plain
   words. The gear (or **Edit**) opens the same window on the selected server and
-  can change its identity provider.
+  can change its identity provider. The window opens as tall as the card it
+  shows and follows the card (no empty band under the buttons, bounded by a
+  minimum and a maximum, the same size in points at 1x and 2x). A banner with
+  the Claimward mark titles it: "Add a server", or "Edit server" when editing.
+  (Apple HIG, Windows: "Choose an initial window size that minimizes empty
+  areas within it"; Panels: a brief title and simple controls.)
 - **Approval**: Connect on a server the helper has not approved asks macOS for
   the administrator's authorization, naming the server's host, then approves it
   and connects. A refusal is shown as such. **−** offers to revoke the approval

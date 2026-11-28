@@ -54,7 +54,7 @@ func main() {
 // the platform has no second window: the form then stays in the main window.
 func openSettingsWindow(vm *ui.ViewModel, queue *ui.Queue, open func(application.WindowConfig, application.Handler) (*application.Window, error)) (func(), bool) {
 	sv := ui.NewSettingsView(vm, queue)
-	w, err := open(application.WindowConfig{Title: "Server", Width: 480, Height: 300}, sv)
+	w, err := open(application.WindowConfig{Title: "Server", Width: 480, Height: 300, FitHeight: true, MinHeight: 120}, sv)
 	if err != nil {
 		log.Printf("claimward-app: settings window: %v (showing the form in the main window)", err)
 		sv.Close()

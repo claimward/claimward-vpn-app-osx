@@ -198,8 +198,11 @@ type ViewModel struct {
 	FormCard                   *mvvm.Observable[int]
 	ServerURL, FormMsg         *mvvm.Observable[string]
 	PreviewName, PreviewDetail *mvvm.Observable[string]
-	previewLogo                string
-	previewURL                 string
+	// FormTitle is the server window's banner: "Add a server", or "Edit server"
+	// on the edit card. Only setCard writes it, so it always follows FormCard.
+	FormTitle   *mvvm.Observable[string]
+	previewLogo string
+	previewURL  string
 	// Providers are the identity providers of the entry being edited; the
 	// chosen one is ProviderIndex, whose title is ProviderName (what a native
 	// pop-up button reports).
@@ -335,6 +338,7 @@ func NewViewModel(core Core, opts ...Option) *ViewModel {
 		LogRows: mvvm.NewObservableList[string](),
 
 		FormCard:      mvvm.NewObservable(FormURL),
+		FormTitle:     mvvm.NewObservable(formTitle(FormURL)),
 		ServerURL:     mvvm.NewObservable(""),
 		FormMsg:       mvvm.NewObservable(""),
 		PreviewName:   mvvm.NewObservable(""),
@@ -426,7 +430,7 @@ func (vm *ViewModel) commands() {
 	vm.CloseSettings = cmd(vm.m.CloseSettings, func(c appvm.Can) bool { return c.CloseSettings })
 	vm.Next = cmd(vm.next, func(c appvm.Can) bool { return c.SaveSettings })
 	vm.ConfirmAdd = cmd(vm.confirmAdd, func(c appvm.Can) bool { return c.SaveSettings })
-	vm.Back = cmd(func() { vm.FormCard.Set(FormURL); vm.FormMsg.Set("") }, func(appvm.Can) bool { return true })
+	vm.Back = cmd(func() { vm.setCard(FormURL); vm.FormMsg.Set("") }, func(appvm.Can) bool { return true })
 	vm.AddServer = cmd(vm.openAdd, func(c appvm.Can) bool { return c.OpenSettings })
 
 	// Connect waits on the servers that exclude each other, as well as the model.
@@ -509,13 +513,27 @@ func (vm *ViewModel) resolvePending(st appvm.State) {
 	}
 }
 
+// formTitle is the banner's text on card.
+func formTitle(card int) string {
+	if card == FormEdit {
+		return "Edit server"
+	}
+	return "Add a server"
+}
+
+// setCard shows card in the server window, and its title in the banner.
+func (vm *ViewModel) setCard(card int) {
+	vm.FormTitle.Set(formTitle(card))
+	vm.FormCard.Set(card)
+}
+
 // openForm shows the server window on card, opening its own window when the
 // platform has one.
 func (vm *ViewModel) openForm(card int) {
 	if _, ok := vm.m.OpenSettings(); !ok {
 		return
 	}
-	vm.FormCard.Set(card)
+	vm.setCard(card)
 	vm.FormMsg.Set("")
 	if vm.openWindow != nil && vm.closeWindow == nil {
 		if close, ok := vm.openWindow(); ok {
@@ -566,7 +584,7 @@ func (vm *ViewModel) previewed(raw string, p backend.Preview, err error) {
 	vm.PreviewDetail.Set(previewDetail(p))
 	vm.LogoTick.Set(vm.LogoTick.Get() + 1)
 	vm.FormMsg.Set("")
-	vm.FormCard.Set(FormPreview)
+	vm.setCard(FormPreview)
 }
 
 func previewDetail(p backend.Preview) string {

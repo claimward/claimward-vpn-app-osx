@@ -5,6 +5,7 @@ package brand
 import (
 	"bytes"
 	"image/png"
+	"strings"
 	"testing"
 )
 
@@ -35,6 +36,15 @@ func TestTrayTemplateIsALargeBlackOnTransparentPNG(t *testing.T) {
 	}
 	if inked == 0 || clear == 0 {
 		t.Errorf("%d inked, %d transparent pixels: not a glyph on transparent", inked, clear)
+	}
+}
+
+func TestTheWindowMarkVectorIsAWhiteSVG(t *testing.T) {
+	if !strings.HasPrefix(strings.TrimSpace(MarkWhiteSVG), "<svg") || !strings.Contains(MarkWhiteSVG, `viewBox="0 0 64 64"`) {
+		t.Fatalf("not the 64x64 mark: %.60q", MarkWhiteSVG)
+	}
+	if !strings.Contains(strings.ToUpper(MarkWhiteSVG), "#FFFFFF") {
+		t.Error("the mark is not white")
 	}
 }
 
