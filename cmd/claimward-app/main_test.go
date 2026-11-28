@@ -40,7 +40,7 @@ func TestASecondWindowThatCannotOpenIsNotOffered(t *testing.T) {
 	if ok || closeWin != nil {
 		t.Errorf("ok %v close %v", ok, closeWin != nil)
 	}
-	if cfg.Title != "Server" || cfg.Width != 480 {
+	if cfg.Title != "Server" || cfg.Width != 480 || !cfg.FitHeight || cfg.MinHeight <= 0 {
 		t.Errorf("window %+v", cfg)
 	}
 }

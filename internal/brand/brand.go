@@ -22,3 +22,10 @@ var TrayTemplate []byte
 //
 //go:embed claimward-mark-white-128.png
 var MarkWhite []byte
+
+// MarkWhiteSVG is the same mark as a vector (64x64 viewBox, white strokes),
+// from claimward/brand macos/claimward-tray-white.svg. The toolkit rasterises it
+// at the size the window draws it, so the banner's logo is sharp at 1x and 2x.
+//
+//go:embed claimward-mark-white.svg
+var MarkWhiteSVG string

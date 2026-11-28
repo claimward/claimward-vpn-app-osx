@@ -122,6 +122,9 @@ type widgets struct {
 	nProvider                            *toolkit.Native
 	done                                 *toolkit.Button
 
+	// banner is the server window's band: the mark and the title.
+	banner *banner
+
 	blank [4]*toolkit.Label
 
 	// shown, logoTick and statusKind are what the ViewModel last said: which
@@ -199,6 +202,7 @@ func bindView(vm *ViewModel, mark func(toolkit.Widget), relayout func()) (*widge
 	for i := range w.blank {
 		w.blank[i] = toolkit.NewLabel("")
 	}
+	w.banner = newBanner()
 	for i := range w.keys {
 		w.keys[i] = toolkit.NewLabel(factKeys[i])
 		w.values[i] = toolkit.NewLabel("")
@@ -261,6 +265,7 @@ func bindView(vm *ViewModel, mark func(toolkit.Widget), relayout func()) (*widge
 		mvvmtk.BindLabel(w.connectNote, vm.ConnectNote, of(w.connectNote)),
 		mvvmtk.BindLabel(w.removeText, vm.RemoveText, of(w.removeText)),
 		mvvmtk.BindLabel(w.formMsg, vm.FormMsg, of(w.formMsg)),
+		mvvmtk.BindLabel(w.banner.title, vm.FormTitle, of(w.banner)),
 		mvvmtk.BindLabel(w.previewName, vm.PreviewName, of(w.previewName)),
 		mvvmtk.BindLabel(w.previewDetail, vm.PreviewDetail, of(w.previewDetail)),
 		mvvmtk.BindLabel(w.editURL, vm.ServerURL, of(w.editURL)),

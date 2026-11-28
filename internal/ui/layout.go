@@ -320,7 +320,8 @@ func layout(w *widgets, c *cards, total int) toolkit.Widget {
 	status.AddFlex(right.VBox, 1)
 
 	root := newStack(px(gap))
-	root.AddFlex(card(c.page, status, serverForm(w, c, total)), 1)
+	form, _ := serverForm(w, c, total, false)
+	root.AddFlex(card(c.page, status, form), 1)
 	root.add(w.busy, rowFor(w.busy, total))
 	root.add(w.message, rowFor(w.message, total))
 	return toolkit.NewPopoverHost(root.VBox)
@@ -328,7 +329,11 @@ func layout(w *widgets, c *cards, total int) toolkit.Widget {
 
 // serverForm is the server window's content: the address to type, then what
 // the address said, or the entry being edited.
-func serverForm(w *widgets, c *cards, total int) *toolkit.VBox {
+//
+// With fit it is laid out for a window of its own, whose height is the
+// content's (see settingsLayout); without, for the main window's page, which
+// the window's height decides. It answers its rows' height in device pixels.
+func serverForm(w *widgets, c *cards, total int, fit bool) (*toolkit.VBox, int) {
 	px := toolkit.Scaled
 	nameW := max(total-px(titleH)-px(gap), 1)
 
@@ -362,18 +367,52 @@ func serverForm(w *widgets, c *cards, total int) *toolkit.VBox {
 	pages.AddWidget(editPage.VBox)
 
 	form := newStack(px(4))
+	if fit {
+		// The window is as tall as the card showing and the lines that have
+		// something to say: nothing is reserved under the last control.
+		pageH := []int{FormURL: urlPage.height(), FormPreview: previewPage.height(), FormEdit: editPage.height()}
+		form.add(pages, pageH[min(max(c.form.Active, 0), len(pageH)-1)])
+		if w.formMsg.Text().Get() != "" {
+			form.add(w.formMsg, rowFor(w.formMsg, total))
+		}
+		return form.VBox, form.height()
+	}
 	form.add(pages, max(px(formCardH+rowH), urlPage.height(), previewPage.height(), editPage.height()))
 	form.add(w.formMsg, max(px(2*rowH), w.formMsg.HeightFor(max(total, 1))))
 	form.AddFlex(w.blank[3], 1)
-	return form.VBox
+	return form.VBox, form.height()
 }
 
-// settingsLayout is the server window: the form, then the line that says
-// what happened to the address.
+// settingsContent is what the server window shows under its banner: the form,
+// then the line that says what happened to the address when there is one. It
+// answers its height in device pixels too, from the same rows it lays out.
+func settingsContent(w *widgets, c *cards, total int) (*toolkit.VBox, int) {
+	root := newStack(toolkit.Scaled(gap))
+	form, h := serverForm(w, c, total, true)
+	root.add(form, h)
+	if w.message.Text().Get() != "" {
+		root.add(w.message, rowFor(w.message, total))
+	}
+	return root.VBox, root.height()
+}
+
+// settingsHeight is the server window's height in device pixels when total wide
+// (inside its margins): the banner, the margin, the content, the margin.
+func settingsHeight(w *widgets, c *cards, total int) int {
+	_, h := settingsContent(w, c, total)
+	return bannerHeight() + h + 2*toolkit.Scaled(margin)
+}
+
+// settingsLayout is the server window: the banner across the top, then the
+// content inside the margin, as tall as it needs and no taller.
 func settingsLayout(w *widgets, c *cards, total int) toolkit.Widget {
-	px := toolkit.Scaled
-	root := newStack(px(gap))
-	root.AddFlex(serverForm(w, c, total), 1)
-	root.add(w.message, rowFor(w.message, total))
-	return toolkit.NewPopoverHost(root.VBox)
+	content, h := settingsContent(w, c, total)
+	root := toolkit.NewVBox()
+	root.Spacing = 0 // the band sits flush on the content: settingsHeight adds no gap
+	root.AddFixed(w.banner, bannerHeight())
+	pad := toolkit.NewPadding(content, margin)
+	content.SetBounds(toolkit.Rect{W: total, H: h}) // what Padding measures a child by
+	_, padded := pad.Measure(total, h)
+	root.AddFixed(pad, padded)
+	return toolkit.NewPopoverHost(root)
 }

@@ -9,6 +9,7 @@
 package ui
 
 import (
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -71,6 +72,9 @@ type View struct {
 	build func(w *widgets, c *cards, total int) toolkit.Widget
 	// mainWindow is set on the main window, whose log wraps to its width.
 	mainWindow bool
+	// fit is set on the server window, whose height is its content's: its layout
+	// fills the frame (the banner is edge to edge) and PreferredHeight answers.
+	fit bool
 
 	theme       *toolkit.Theme
 	buf         []byte
@@ -108,7 +112,9 @@ func NewView(vm *ViewModel, queue *Queue) *View {
 // WithSettingsWindow). Its Frame drains queue too: both windows run on the UI
 // thread, so whichever draws first runs what was posted.
 func NewSettingsView(vm *ViewModel, queue *Queue) *View {
-	return newView(vm, queue, settingsLayout)
+	v := newView(vm, queue, settingsLayout)
+	v.fit = true
+	return v
 }
 
 func newView(vm *ViewModel, queue *Queue, build func(*widgets, *cards, int) toolkit.Widget) *View {
@@ -152,7 +158,28 @@ func (v *View) arrange() {
 		}
 		v.root, v.builtAt, v.builtShown, v.builtKey = v.build(v.w, v.cards, total), s, v.w.shown, key
 	}
+	if v.fit {
+		// The banner runs edge to edge: the layout keeps its own margins.
+		v.root.SetBounds(toolkit.Rect{W: v.width, H: v.high})
+		return
+	}
 	v.root.SetBounds(toolkit.Rect{X: m, Y: m, W: v.width - 2*m, H: v.high - 2*m})
+}
+
+// PreferredHeight is the height, in logical points, the window needs to show its
+// content at width logical points wide: what application.HeightFitter asks, so
+// a window of its own is exactly as tall as that and has no empty band under its
+// last control. It is measured in device pixels at the current scale and
+// divided by it, rounded up, so the answer is the same at 1x and 2x up to the
+// rounding of the fonts. It is 0 (no opinion) for a window that lays out to
+// its own height.
+func (v *View) PreferredHeight(width float64) float64 {
+	s := toolkit.MetricScale()
+	if !v.fit || width <= 0 || s <= 0 {
+		return 0
+	}
+	total := max(int(math.Round(width*s))-2*toolkit.Scaled(margin), 1)
+	return math.Ceil(float64(settingsHeight(v.w, v.cards, total)) / s)
 }
 
 // Frame runs what was posted to the UI thread, then draws if anything
@@ -358,6 +385,7 @@ var (
 	_ application.Accessible            = (*View)(nil)
 	_ application.NativeControlProvider = (*View)(nil)
 	_ application.Handler               = (*View)(nil)
+	_ application.HeightFitter          = (*View)(nil)
 	_ application.ShortcutSink          = (*View)(nil)
 	_ application.AppearanceSink        = (*View)(nil)
 )
