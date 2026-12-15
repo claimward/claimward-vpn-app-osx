@@ -350,13 +350,15 @@ func Plist(helperPath string) []byte {
 
 // ConfigFile is the helper's first configuration: the servers it approves in
 // advance (possibly none: the person approves one with the system's dialog).
-func ConfigFile(servers []string) ([]byte, error) {
+func ConfigFile(servers []string) []byte {
 	if servers == nil {
 		servers = []string{}
 	}
-	return json.MarshalIndent(struct {
+	// A list of strings always marshals: there is no error to report.
+	b, _ := json.MarshalIndent(struct {
 		Servers []string `json:"servers"`
 	}{servers}, "", "  ")
+	return b
 }
 
 // bootout stops and unloads the daemon; it is not an error that it was not
@@ -433,11 +435,7 @@ func (e *Env) installDaemon(helperSrc string, servers []string) error {
 
 	e.step("Writing the helper's configuration")
 	if _, err := lstat("config.lstat", e.Paths.Config()); errors.Is(err, fs.ErrNotExist) {
-		cfg, err := ConfigFile(servers)
-		if err != nil {
-			return err
-		}
-		if err := e.writeFile(e.Paths.Config(), append(cfg, '\n'), 0o644); err != nil {
+		if err := e.writeFile(e.Paths.Config(), append(ConfigFile(servers), '\n'), 0o644); err != nil {
 			return err
 		}
 	} else if err != nil {

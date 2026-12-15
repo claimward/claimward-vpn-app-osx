@@ -4,6 +4,7 @@ package installer
 
 import (
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -173,7 +174,7 @@ func TestValidateAppRefusals(t *testing.T) {
 	if err := os.WriteFile(f, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := ValidateApp(f); err == nil || !strings.Contains(err.Error(), "not a directory") {
+	if err := ValidateApp(f); err == nil || !strings.Contains(err.Error(), "is not a directory") {
 		t.Errorf("a file: %v", err)
 	}
 	// A required part that is a folder: the walk would let it through.
@@ -278,5 +279,82 @@ func TestInstallAppRefusals(t *testing.T) {
 	}
 	if got, err := InstallApp(src, dir); got != "" || !errors.Is(err, errInjected) {
 		t.Errorf("failed placement: %q %v", got, err)
+	}
+}
+
+// noPanic fails the test, as an assertion, when f panics: a removed guard in
+// front of a nil value is a wrong answer here, not a crash that happens to turn
+// the suite red.
+func noPanic(t *testing.T, what string, f func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("%s panicked: %v", what, r)
+		}
+	}()
+	f()
+}
+
+func TestGuardsInFrontOfNilValues(t *testing.T) {
+	var r recorder
+	e, _ := r.env(t)
+	exe := filepath.Join(t.TempDir(), "Installer.app", "Contents", "MacOS", "claimward-installer")
+	for _, args := range [][]string{nil, {ActionInstall, "x"}} {
+		noPanic(t, "runPrivileged", func() {
+			err := runPrivileged(args, exe, 0, e)
+			if err == nil || !strings.Contains(err.Error(), "expected one argument") {
+				t.Errorf("%v: %v", args, err)
+			}
+		})
+	}
+	// The unprivileged copy never chowns, and has no Chown to call.
+	noPanic(t, "copy without chown", func() {
+		src, dst := writeApp(t, t.TempDir()), filepath.Join(t.TempDir(), "out")
+		if err := (&Env{NoChown: true}).copyTree(src, dst); err != nil {
+			t.Error(err)
+		}
+	})
+	noPanic(t, "controller without PlaceApp", func() {
+		c := &Controller{}
+		if err := c.Install("/Users/x/Applications"); err == nil || !strings.Contains(err.Error(), "no way to place") {
+			t.Errorf("%v", err)
+		}
+	})
+	noPanic(t, "controller whose tool does not start", func() {
+		c := &Controller{Start: func(string) (io.ReadCloser, error) { return nil, errInjected }}
+		if err := c.Install(SystemApplications); !errors.Is(err, errInjected) {
+			t.Errorf("%v", err)
+		}
+		if err := c.Uninstall(SystemApplications); !errors.Is(err, errInjected) {
+			t.Errorf("%v", err)
+		}
+	})
+}
+
+func TestRunPrivilegedReportsItsReasons(t *testing.T) {
+	var r recorder
+	e, _ := r.env(t)
+	if err := runPrivileged([]string{ActionInstall}, "/not/a/bundle", 0, e); err == nil || !strings.Contains(err.Error(), "not inside an application bundle") {
+		t.Errorf("source: %v", err)
+	}
+	// A bundled server list that cannot be read is an error, not an empty list.
+	dir := t.TempDir()
+	writeApp(t, dir)
+	exe := filepath.Join(dir, "Installer.app", "Contents", "MacOS", "claimward-installer")
+	if err := os.MkdirAll(filepath.Join(dir, "Installer.app", "Contents", "Resources", configName), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := BundledServers(exe); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("unreadable list: %v", err)
+	}
+	if err := runPrivileged([]string{ActionInstall}, exe, 0, e); err == nil || !strings.Contains(err.Error(), "is a directory") {
+		t.Errorf("install with an unreadable list: %v", err)
+	}
+}
+
+func TestOutcomeReportsAReadError(t *testing.T) {
+	steps, err := Outcome(iotestErr{})
+	if err == nil || err.Error() != "read" || steps != nil {
+		t.Errorf("%v %v", steps, err)
 	}
 }

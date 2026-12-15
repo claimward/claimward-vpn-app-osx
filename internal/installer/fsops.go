@@ -9,9 +9,14 @@ import (
 )
 
 // fault is nil outside tests. A test sets it to make one named filesystem
-// operation fail, which is how every error branch of the installer is held: the
-// real calls cannot be made to fail on demand (a full disk, a file that
-// vanishes between two calls, a root-only path).
+// operation report a failure, which is how every error branch of the installer
+// is held: the real calls cannot be made to fail on demand (a full disk, a file
+// that vanishes between two calls, a root-only path).
+//
+// Every wrapper does the real operation first and reports the fault after it,
+// with the real result alongside: a caller that ignores the error carries on
+// with a working value, so dropping a check is a silent success and not a crash
+// or a failure further down that would hide it.
 var fault func(op, path string) error
 
 func failed(op, path string) error {
@@ -22,84 +27,100 @@ func failed(op, path string) error {
 }
 
 func lstat(op, path string) (fs.FileInfo, error) {
-	if err := failed(op, path); err != nil {
-		return nil, err
+	fi, err := os.Lstat(path)
+	if err == nil {
+		err = failed(op, path)
 	}
-	return os.Lstat(path)
+	return fi, err
 }
 
 func openFile(op, path string, flag int, perm fs.FileMode) (*os.File, error) {
-	if err := failed(op, path); err != nil {
-		return nil, err
+	f, err := os.OpenFile(path, flag, perm)
+	if err == nil {
+		err = failed(op, path)
 	}
-	return os.OpenFile(path, flag, perm)
+	return f, err
 }
 
 func mkdir(op, path string, perm fs.FileMode) error {
-	if err := failed(op, path); err != nil {
+	if err := os.Mkdir(path, perm); err != nil {
 		return err
 	}
-	return os.Mkdir(path, perm)
+	return failed(op, path)
 }
 
 func mkdirAll(op, path string, perm fs.FileMode) error {
-	if err := failed(op, path); err != nil {
+	if err := os.MkdirAll(path, perm); err != nil {
 		return err
 	}
-	return os.MkdirAll(path, perm)
+	return failed(op, path)
 }
 
 func chmod(op, path string, mode fs.FileMode) error {
-	if err := failed(op, path); err != nil {
+	if err := os.Chmod(path, mode); err != nil {
 		return err
 	}
-	return os.Chmod(path, mode)
+	return failed(op, path)
 }
 
 func removeAll(op, path string) error {
-	if err := failed(op, path); err != nil {
+	if err := os.RemoveAll(path); err != nil {
 		return err
 	}
-	return os.RemoveAll(path)
+	return failed(op, path)
 }
 
 func rename(op, from, to string) error {
-	if err := failed(op, to); err != nil {
+	if err := os.Rename(from, to); err != nil {
 		return err
 	}
-	return os.Rename(from, to)
+	return failed(op, to)
 }
 
 // closeFile closes f; a fault is reported after the close, as a late write
 // error would be.
 func closeFile(op string, f *os.File) error {
-	err := f.Close()
-	if fe := failed(op, f.Name()); fe != nil {
-		return fe
+	if err := f.Close(); err != nil {
+		return err
 	}
-	return err
+	return failed(op, f.Name())
 }
 
 func writeTo(op string, f *os.File, b []byte) error {
-	if err := failed(op, f.Name()); err != nil {
+	if _, err := f.Write(b); err != nil {
 		return err
 	}
-	_, err := f.Write(b)
-	return err
+	return failed(op, f.Name())
 }
 
 func relPath(op, base, target string) (string, error) {
-	if err := failed(op, target); err != nil {
-		return "", err
+	rel, err := filepath.Rel(base, target)
+	if err == nil {
+		err = failed(op, target)
 	}
-	return filepath.Rel(base, target)
+	return rel, err
 }
 
 func entryInfo(op string, d fs.DirEntry) (fs.FileInfo, error) {
-	if err := failed(op, d.Name()); err != nil {
-		return nil, err
+	fi, err := d.Info()
+	if err == nil {
+		err = failed(op, d.Name())
 	}
-	return d.Info()
+	return fi, err
+}
+
+// walkDir is filepath.WalkDir. A fault is what the walk reports for its root,
+// after the walk has been made to the end: a callback that ignores it has seen
+// every file.
+func walkDir(op, root string, fn fs.WalkDirFunc) error {
+	werr := filepath.WalkDir(root, fn)
+	if werr != nil {
+		return werr
+	}
+	if err := failed(op, root); err != nil {
+		return fn(root, rootEntry{}, err)
+	}
+	return nil
 }
 
 // rootEntry stands for the walk's root when a fault is injected into the walk
@@ -110,11 +131,3 @@ func (rootEntry) Name() string               { return "" }
 func (rootEntry) IsDir() bool                { return true }
 func (rootEntry) Type() fs.FileMode          { return fs.ModeDir }
 func (rootEntry) Info() (fs.FileInfo, error) { return nil, nil }
-
-// walkDir is filepath.WalkDir; a fault is what the walk reports for its root.
-func walkDir(op, root string, fn fs.WalkDirFunc) error {
-	if err := failed(op, root); err != nil {
-		return fn(root, rootEntry{}, err)
-	}
-	return filepath.WalkDir(root, fn)
-}
