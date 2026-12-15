@@ -474,8 +474,7 @@ func (w *window) clickedOther(x, y int) bool {
 	if w.cur != stepDestination {
 		return false
 	}
-	b := w.other.Bounds()
-	return x >= b.X && x < b.X+b.W && y >= b.Y && y < b.Y+b.H
+	return w.other.HitTest(x, y)
 }
 
 // theme is a plain light theme: an installer needs no brand skin.
