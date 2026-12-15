@@ -1,0 +1,518 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+// Package installer is what the Claimward installer does as root: copy
+// Claimward.app into /Applications, put the helper in
+// /Library/PrivilegedHelperTools, write its configuration and its
+// LaunchDaemon, and load it (the same layout as scripts/install-helper.sh).
+//
+// It runs from a process the system started as root (the installer re-executes
+// itself through Authorization Services), so everything it is given is
+// distrusted: the only argument it accepts is the action, every destination is
+// a constant, and the source is not an argument at all but derived from where
+// the installer itself runs (SourceApp). Everything that touches the system
+// goes through Env, so the tests run on a temporary root without privileges.
+package installer
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/claimward/claimward-vpn-client/pkg/secureurl"
+)
+
+// The system's own locations, as scripts/install-helper.sh uses them.
+const (
+	Label       = "com.claimward.helper"
+	AppName     = "Claimward.app"
+	appDir      = "/Applications"
+	helperDir   = "/Library/PrivilegedHelperTools"
+	helperName  = "claimward-helper"
+	daemonDir   = "/Library/LaunchDaemons"
+	configDir   = "/Library/Application Support/Claimward"
+	configName  = "helper.json"
+	socketPath  = "/var/run/claimward-helper.sock"
+	launchctl   = "/bin/launchctl"
+	appExecName = "claimward-app"
+	maxConfig   = 64 << 10
+)
+
+// The bounds on the source tree; variables so that the tests can lower them.
+var (
+	maxFiles     = 10000
+	maxTreeBytes = int64(1 << 30)
+)
+
+// The actions the privileged mode accepts, and its answers on stdout.
+const (
+	ActionInstall   = "--privileged-install"
+	ActionUninstall = "--privileged-uninstall"
+	// OK ends a successful run's output; a failed run ends with a line that
+	// starts with ErrorPrefix. The tool's exit status does not reach the
+	// caller (Authorization Services does not return it), so this is how the
+	// outcome travels.
+	OK          = "OK"
+	ErrorPrefix = "ERROR "
+	StepPrefix  = "STEP "
+)
+
+// Paths places the installer's destinations under Root, which is "" for the
+// real system and a temporary directory in the tests.
+type Paths struct{ Root string }
+
+func (p Paths) at(s string) string { return filepath.Join(p.Root, s) }
+
+// App is where Claimward.app goes.
+func (p Paths) App() string { return p.at(filepath.Join(appDir, AppName)) }
+
+// Helper is where the daemon runs the helper from.
+func (p Paths) Helper() string { return p.at(filepath.Join(helperDir, helperName)) }
+
+// Plist is the LaunchDaemon's property list.
+func (p Paths) Plist() string { return p.at(filepath.Join(daemonDir, Label+".plist")) }
+
+// Config is the helper's configuration file.
+func (p Paths) Config() string { return p.at(filepath.Join(configDir, configName)) }
+
+// Socket is the helper's socket.
+func (p Paths) Socket() string { return p.at(socketPath) }
+
+// Env is what the installer needs from the system.
+type Env struct {
+	Paths Paths
+	// Chown sets the owner without following a symbolic link (os.Lchown).
+	Chown func(path string, uid, gid int) error
+	// Run runs a program, by absolute path, and returns its combined output.
+	Run func(prog string, args ...string) ([]byte, error)
+	// Out receives the STEP lines.
+	Out io.Writer
+}
+
+func (e *Env) step(format string, a ...any) {
+	if e.Out != nil {
+		fmt.Fprintf(e.Out, StepPrefix+format+"\n", a...)
+	}
+}
+
+// SourceApp is the Claimward.app to install: the one beside the installer's
+// own bundle, derived from exe (the installer's executable), never from an
+// argument. exe must be <dir>/<Name>.app/Contents/MacOS/<file>.
+func SourceApp(exe string) (string, error) {
+	if !filepath.IsAbs(exe) || filepath.Clean(exe) != exe {
+		return "", fmt.Errorf("installer: executable %q is not a clean absolute path", exe)
+	}
+	macos := filepath.Dir(exe)
+	contents := filepath.Dir(macos)
+	bundle := filepath.Dir(contents)
+	if filepath.Base(macos) != "MacOS" || filepath.Base(contents) != "Contents" || !strings.HasSuffix(bundle, ".app") || filepath.Base(bundle) == ".app" {
+		return "", fmt.Errorf("installer: %q is not inside an application bundle", exe)
+	}
+	return filepath.Join(filepath.Dir(bundle), AppName), nil
+}
+
+// BundledServers reads the optional server list the installer was built with,
+// Contents/Resources/helper.json of its own bundle, and checks every address.
+func BundledServers(exe string) ([]string, error) {
+	path := filepath.Join(filepath.Dir(filepath.Dir(exe)), "Resources", configName)
+	b, err := readSmall(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return ParseServers(b)
+}
+
+// ParseServers parses {"servers": [...]} and checks every address as the
+// helper will.
+func ParseServers(b []byte) ([]string, error) {
+	var c struct {
+		Servers []string `json:"servers"`
+	}
+	if err := json.Unmarshal(b, &c); err != nil {
+		return nil, fmt.Errorf("installer: servers: %w", err)
+	}
+	for _, s := range c.Servers {
+		if err := secureurl.Check(s); err != nil {
+			return nil, fmt.Errorf("installer: server %q: %w", s, err)
+		}
+	}
+	return c.Servers, nil
+}
+
+func readSmall(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, maxConfig+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(b) > maxConfig {
+		return nil, fmt.Errorf("installer: %s is larger than %d bytes", path, maxConfig)
+	}
+	return b, nil
+}
+
+// ValidateApp refuses a source that is not a plain Claimward.app: a symbolic
+// link, a device or a socket anywhere in it, too many files or too many bytes,
+// or no app and helper executable.
+func ValidateApp(src string) error {
+	if fi, err := os.Lstat(src); err != nil {
+		return err
+	} else if !fi.IsDir() {
+		return fmt.Errorf("installer: %s is not a directory", src)
+	}
+	for _, rel := range []string{"Contents/Info.plist", "Contents/MacOS/" + appExecName, "Contents/MacOS/" + helperName} {
+		fi, err := os.Lstat(filepath.Join(src, rel))
+		if err != nil {
+			return fmt.Errorf("installer: %s lacks %s: %w", src, rel, err)
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("installer: %s/%s is not a regular file", src, rel)
+		}
+	}
+	files, total := 0, int64(0)
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("installer: %s is not a regular file or directory", path)
+		}
+		files++
+		total += fi.Size()
+		if files > maxFiles || total > maxTreeBytes {
+			return fmt.Errorf("installer: %s is too large to be Claimward.app", src)
+		}
+		return nil
+	})
+}
+
+// copyTree copies src to dst (which must not exist), every directory 0755 and
+// every file 0755 or 0644 by whether the source is executable, owned by
+// root:wheel, following no link.
+func (e *Env) copyTree(src, dst string) error {
+	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		to := filepath.Join(dst, rel)
+		if d.IsDir() {
+			if err := os.Mkdir(to, 0o755); err != nil {
+				return err
+			}
+			return e.Chown(to, 0, 0)
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !fi.Mode().IsRegular() {
+			return fmt.Errorf("installer: %s is not a regular file", path)
+		}
+		mode := fs.FileMode(0o644)
+		if fi.Mode()&0o111 != 0 {
+			mode = 0o755
+		}
+		return e.copyFile(path, to, mode)
+	})
+}
+
+// copyFile writes a new file, which must not exist, with the given mode and
+// root:wheel as its owner.
+func (e *Env) copyFile(src, dst string, mode fs.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(dst, mode); err != nil {
+		return err
+	}
+	return e.Chown(dst, 0, 0)
+}
+
+// writeFile replaces dst atomically with content, root:wheel, mode.
+func (e *Env) writeFile(dst string, content []byte, mode fs.FileMode) error {
+	if err := e.mkdir(filepath.Dir(dst)); err != nil {
+		return err
+	}
+	tmp := dst + ".tmp"
+	if err := os.RemoveAll(tmp); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(content); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		return err
+	}
+	if err := e.Chown(tmp, 0, 0); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+// mkdir makes dir, 0755 root:wheel, when it is missing.
+func (e *Env) mkdir(dir string) error {
+	if _, err := os.Lstat(dir); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return e.Chown(dir, 0, 0)
+}
+
+// Plist is the LaunchDaemon's property list: the helper, at boot, kept alive.
+func Plist(helperPath string) []byte {
+	return []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>` + Label + `</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>` + helperPath + `</string>
+    </array>
+
+    <!-- Start at boot and keep the helper alive. -->
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/var/log/claimward-helper.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/claimward-helper.log</string>
+</dict>
+</plist>
+`)
+}
+
+// ConfigFile is the helper's first configuration: the servers it approves in
+// advance (possibly none: the person approves one with the system's dialog).
+func ConfigFile(servers []string) ([]byte, error) {
+	if servers == nil {
+		servers = []string{}
+	}
+	return json.MarshalIndent(struct {
+		Servers []string `json:"servers"`
+	}{servers}, "", "  ")
+}
+
+// bootout stops and unloads the daemon; it is not an error that it was not
+// loaded.
+func (e *Env) bootout() {
+	_, _ = e.Run(launchctl, "bootout", "system/"+Label)
+}
+
+// Install puts Claimward.app, the helper, its configuration and its daemon in
+// place and loads it. It is safe to run again: an upgrade stops the daemon,
+// replaces the files and starts it, and keeps an existing configuration.
+func (e *Env) Install(src string, servers []string) error {
+	if err := ValidateApp(src); err != nil {
+		return err
+	}
+	e.step("Stopping the helper")
+	e.bootout()
+
+	e.step("Copying %s to %s", AppName, appDir)
+	app := e.Paths.App()
+	if err := e.mkdir(filepath.Dir(app)); err != nil {
+		return err
+	}
+	staging := filepath.Join(filepath.Dir(app), "."+AppName+".installing")
+	if err := os.RemoveAll(staging); err != nil {
+		return err
+	}
+	if err := e.copyTree(src, staging); err != nil {
+		_ = os.RemoveAll(staging)
+		return err
+	}
+	if err := os.RemoveAll(app); err != nil {
+		_ = os.RemoveAll(staging)
+		return err
+	}
+	if err := os.Rename(staging, app); err != nil {
+		return err
+	}
+
+	e.step("Installing the helper")
+	if err := e.mkdir(filepath.Dir(e.Paths.Helper())); err != nil {
+		return err
+	}
+	// From the copy that is now root's, not from the source again.
+	if err := e.replaceFile(filepath.Join(app, "Contents", "MacOS", helperName), e.Paths.Helper(), 0o755); err != nil {
+		return err
+	}
+
+	e.step("Writing the helper's configuration")
+	if _, err := os.Lstat(e.Paths.Config()); errors.Is(err, fs.ErrNotExist) {
+		cfg, err := ConfigFile(servers)
+		if err != nil {
+			return err
+		}
+		if err := e.writeFile(e.Paths.Config(), append(cfg, '\n'), 0o644); err != nil {
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+
+	e.step("Installing the LaunchDaemon")
+	// The plist names the real location, whatever Root is.
+	if err := e.writeFile(e.Paths.Plist(), Plist(filepath.Join(helperDir, helperName)), 0o644); err != nil {
+		return err
+	}
+
+	e.step("Starting the helper")
+	for _, args := range [][]string{{"bootstrap", "system", e.Paths.Plist()}, {"enable", "system/" + Label}} {
+		if out, err := e.Run(launchctl, args...); err != nil {
+			return fmt.Errorf("installer: launchctl %s: %w: %s", args[0], err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+// replaceFile copies src over dst through a temporary file.
+func (e *Env) replaceFile(src, dst string, mode fs.FileMode) error {
+	tmp := dst + ".tmp"
+	if err := os.RemoveAll(tmp); err != nil {
+		return err
+	}
+	if err := e.copyFile(src, tmp, mode); err != nil {
+		return err
+	}
+	return os.Rename(tmp, dst)
+}
+
+// Uninstall stops the daemon and removes it, the helper, the socket and the
+// app. The configuration and the approved servers stay: they are the
+// administrator's.
+func (e *Env) Uninstall() error {
+	e.step("Stopping the helper")
+	e.bootout()
+	e.step("Removing the files")
+	for _, p := range []string{e.Paths.Plist(), e.Paths.Helper(), e.Paths.Socket(), e.Paths.App()} {
+		if err := os.RemoveAll(p); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// RunPrivileged is the privileged mode: args is os.Args[1:], exe the
+// installer's executable, euid the effective user. It accepts exactly one
+// argument, an action; it writes STEP lines and ends with OK or an ERROR line,
+// and returns the process's exit status.
+func RunPrivileged(args []string, exe string, euid int, e *Env) int {
+	err := runPrivileged(args, exe, euid, e)
+	if err != nil {
+		fmt.Fprintln(e.Out, ErrorPrefix+oneLine(err.Error()))
+		return 1
+	}
+	fmt.Fprintln(e.Out, OK)
+	return 0
+}
+
+func runPrivileged(args []string, exe string, euid int, e *Env) error {
+	if euid != 0 {
+		return errors.New("the privileged mode runs as root only")
+	}
+	if len(args) != 1 {
+		return fmt.Errorf("expected one argument, got %d", len(args))
+	}
+	switch args[0] {
+	case ActionInstall:
+		src, err := SourceApp(exe)
+		if err != nil {
+			return err
+		}
+		servers, err := BundledServers(exe)
+		if err != nil {
+			return err
+		}
+		return e.Install(src, servers)
+	case ActionUninstall:
+		return e.Uninstall()
+	}
+	return fmt.Errorf("unknown action %q", args[0])
+}
+
+func oneLine(s string) string {
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' {
+			return ' '
+		}
+		return r
+	}, s)
+}
+
+// Outcome reads the privileged mode's output to its end: the steps it
+// reported, and nil only if it ended with OK. A tool that was killed, or whose
+// output was cut short, is an error: no news is not good news.
+func Outcome(r io.Reader) (steps []string, err error) {
+	b, err := io.ReadAll(io.LimitReader(r, 1<<20))
+	if err != nil {
+		return nil, err
+	}
+	var last string
+	for _, line := range strings.Split(strings.TrimRight(string(b), "\n"), "\n") {
+		switch {
+		case strings.HasPrefix(line, StepPrefix):
+			steps = append(steps, strings.TrimPrefix(line, StepPrefix))
+		case line != "":
+			last = line
+		}
+	}
+	switch {
+	case last == OK:
+		return steps, nil
+	case strings.HasPrefix(last, ErrorPrefix):
+		return steps, errors.New(strings.TrimPrefix(last, ErrorPrefix))
+	}
+	return steps, errors.New("the installer's privileged part ended without an answer")
+}

@@ -157,6 +157,41 @@ sudo ./scripts/install-helper.sh https://vpn.example.org   # root LaunchDaemon +
 ./bin/claimward-app                # tray app; click Connect
 ```
 
+## Graphical installer (DMG, internal use)
+
+`task dmg:installer` builds `dist/Claimward-Installer.dmg`, holding
+`Claimward.app` and `Claimward Installer.app`. Set `SERVERS=helper.json` to bake
+the server list into the installer (it is validated before use; an existing
+helper configuration is preserved on upgrade).
+
+The build is **ad-hoc signed only** (no Developer ID, no notarisation), so
+Gatekeeper blocks the first launch. Open the DMG, then either right-click
+`Claimward Installer` and choose **Open**, or try to open it once and use
+System Settings > Privacy & Security > **Open Anyway**. Do not disable
+Gatekeeper.
+
+Click **Install**: the system authorisation dialog appears (Touch ID or
+password). The installer then copies `Claimward.app` to `/Applications`
+(root:wheel, so a user cannot swap the privileged helper), writes the
+`com.claimward.helper` LaunchDaemon and starts it. It reports success only once
+the helper answers on `/var/run/claimward-helper.sock`. Re-running upgrades in
+place; **Uninstall** removes both.
+
+Check by hand:
+
+```sh
+launchctl print system/com.claimward.helper
+ls -l /var/run/claimward-helper.sock
+ls -ld /Applications/Claimward.app        # root wheel
+```
+
+Security model: the installer re-executes itself as root in a hidden mode that
+takes a single `install` or `uninstall` argument. Destinations are constants; the
+source is the `Claimward.app` next to the installer, refused if it holds
+symlinks, non-regular files, or exceeds file and size caps. The source is read
+from the read-only DMG mount; a swap between validation and copy is accepted,
+as the caller is already an administrator.
+
 ## Tenants
 
 A person may belong to several tenants (claimward-vpn-server matches them on

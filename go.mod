@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/claimward/claimward-vpn-client v0.12.3
+	github.com/go-macos/authorization v0.1.0
 	github.com/go-macos/objc v0.13.0
 	github.com/go-widgets/application v0.18.0
 	github.com/go-widgets/mvvm v0.15.0

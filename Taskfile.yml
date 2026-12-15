@@ -41,6 +41,11 @@ tasks:
       - go build -o {{.BIN}}/{{.HELPER}} ./cmd/claimward-helper
     # No sources/generates; see build:app.
 
+  build:installer:
+    desc: Build the graphical installer
+    cmds:
+      - go build -o {{.BIN}}/claimward-installer ./cmd/claimward-installer
+
   build:
     desc: Build the app and the helper
     deps: [build:app, build:helper]
@@ -111,6 +116,41 @@ tasks:
             -ov -format UDZO -fs HFS+ dist/Claimward.dmg >/dev/null
           rm -rf "$STAGE"
           echo "built dist/Claimward.dmg ($(du -h dist/Claimward.dmg | cut -f1))"
+        silent: true
+
+  bundle:installer:
+    desc: Build "Claimward Installer.app" (ad-hoc signed; optional SERVERS=helper.json to bake in the server list)
+    deps: [build:installer]
+    cmds:
+      - cmd: |
+          set -e
+          APP="dist/Claimward Installer.app"
+          rm -rf "$APP"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp bin/claimward-installer "$APP/Contents/MacOS/claimward-installer"
+          cp deploy/Info.installer.plist "$APP/Contents/Info.plist"
+          cp deploy/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+          if [ -n "{{.SERVERS}}" ]; then cp "{{.SERVERS}}" "$APP/Contents/Resources/helper.json"; fi
+          # Ad-hoc only: there is no Developer ID, so Gatekeeper asks for a
+          # one-time right-click > Open (see README).
+          codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "warn: codesign failed (continuing)"
+          echo "built $APP"
+        silent: true
+
+  dmg:installer:
+    desc: Package the installer and Claimward.app into dist/Claimward-Installer.dmg
+    deps: [bundle, bundle:installer]
+    cmds:
+      - cmd: |
+          set -e
+          STAGE="$(mktemp -d)"
+          cp -R dist/Claimward.app "$STAGE/"
+          cp -R "dist/Claimward Installer.app" "$STAGE/"
+          rm -f dist/Claimward-Installer.dmg
+          hdiutil create -volname "Claimward" -srcfolder "$STAGE" \
+            -ov -format UDZO -fs HFS+ dist/Claimward-Installer.dmg >/dev/null
+          rm -rf "$STAGE"
+          echo "built dist/Claimward-Installer.dmg ($(du -h dist/Claimward-Installer.dmg | cut -f1))"
         silent: true
 
   test:deploy:

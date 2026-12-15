@@ -33,6 +33,8 @@ github.com/go-jose/go-jose/v4 v4.1.4 h1:moDMcTHmvE6Groj34emNPLs/qtYXRVcd6S7NHbHz
 github.com/go-jose/go-jose/v4 v4.1.4/go.mod h1:x4oUasVrzR7071A4TnHLGSPpNOm2a21K9Kf04k1rs08=
 github.com/go-macos/appkit v0.10.0 h1:63fF49tfMl/MvH5xAjjahtEoi3ykADwgMp9Fh22D17M=
 github.com/go-macos/appkit v0.10.0/go.mod h1:EoLrMkUybBO4mnp/XiEXrR5+BiaZ8Ns592THdUiw44M=
+github.com/go-macos/authorization v0.1.0 h1:prMBjAtbnalt5+H3opmx6vLn8so1QE8K3J475RALpF0=
+github.com/go-macos/authorization v0.1.0/go.mod h1:+mph6Nb+07ZwPoETUYZcOgBPw7ikauKC5d5SwOUJ6F8=
 github.com/go-macos/metal v0.6.0 h1:17qzYBLWo9D6zfiHC3YqKs6LJivke2MJ0Y1U51311FE=
 github.com/go-macos/metal v0.6.0/go.mod h1:BiclSGJgONDekug12CQtlINic9zMmXF7m/iA7bQn4hM=
 github.com/go-macos/objc v0.13.0 h1:c7dvIpoHa94F8LSol0fXuf58nv++vwen9Z89jEfxAWw=
