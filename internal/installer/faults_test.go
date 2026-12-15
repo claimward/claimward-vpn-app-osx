@@ -360,7 +360,7 @@ func TestRunPrivilegedReportsItsReasons(t *testing.T) {
 func TestCopyTreeReportsTheWalkError(t *testing.T) {
 	src, dst := writeApp(t, t.TempDir()), filepath.Join(t.TempDir(), "out")
 	fault = func(op, path string) error {
-		if op == "copy.walk" {
+		if op == "copy.dir.read" {
 			return errInjected
 		}
 		return nil

@@ -198,7 +198,8 @@ ls -ld /Applications/Claimward.app                       # root wheel, if chosen
 
 Security model: the installer re-executes itself as root in a hidden mode that
 takes a single fixed argument (`--privileged-install`,
-`--privileged-install-helper` or `--privileged-uninstall`); **no path ever
+`--privileged-install-helper`, `--privileged-uninstall` or
+`--privileged-uninstall-helper`); **no path ever
 crosses the privilege boundary**. For `/Applications`, root copies the app
 (root:wheel, so a user cannot swap it). For any other folder the unprivileged
 process validates the destination (absolute, clean, no NUL, not `/`, no
@@ -206,9 +207,33 @@ symbolic link in the path, an existing folder) and copies the app as the user;
 root then installs only the helper, config and plist, taking the helper from the
 `Claimward.app` beside the installer, so root never writes into, or follows a
 link inside, a folder the user controls. The source is refused if it holds
-symlinks, non-regular files, or exceeds file and size caps. The source is read
-from the read-only DMG mount; a swap between validation and copy is accepted,
-as the caller is already an administrator.
+symlinks, non-regular files, or exceeds file and size caps.
+
+**The source must be one that a user cannot change.** Run the installer from the
+mounted DMG, without copying it anywhere. Before it reads anything, the
+privileged side accepts a `Claimward.app` only if its volume is mounted
+read-only (the DMG) or if every entry from the app down is owned by root and not
+writable by group or others; otherwise it refuses and installs nothing, because
+a process of any local user, which never had the administrator's password, could
+replace the helper before root copies and runs it. The same applies to the
+`/Applications` copy: root first copies the app into a private folder only root
+can enter (`/Library/Application Support/Claimward/.staging`, root:wheel 0700),
+reading every file through an open descriptor (no link followed, regular files
+only, sizes and counts bounded while copying, so a swap after validation reaches
+nothing outside the source), installs the helper and the app from that private
+copy, and renames it into `/Applications`. If the upgrade fails after the old
+helper was stopped, the old helper is started again.
+
+macOS may run a downloaded installer from a randomized read-only copy (App
+Translocation), where `Claimward.app` is not beside it. The installer detects
+this and asks you to open the DMG and run it from there; copy neither
+application out of the DMG first.
+
+**Uninstall** removes the helper, the daemon and the socket. For the
+`/Applications` destination it also removes `/Applications/Claimward.app`; for
+an app installed in a folder of your own it removes only that folder's
+`Claimward.app` and never touches `/Applications`, which may hold another
+installation. `~/Applications` is offered only if it already exists.
 
 ## Tenants
 

@@ -22,6 +22,11 @@ type recorder struct {
 func (r *recorder) env(t *testing.T) (*Env, *bytes.Buffer) {
 	t.Helper()
 	out := &bytes.Buffer{}
+	// The test's temporary tree is the user's, which the real check refuses;
+	// the tests of that check call checkTrusted and Install with it in place.
+	old := trustSource
+	trustSource = func(string) error { return nil }
+	t.Cleanup(func() { trustSource = old })
 	return &Env{
 		Paths: Paths{Root: t.TempDir()},
 		Chown: func(p string, uid, gid int) error {
@@ -490,12 +495,28 @@ func TestController(t *testing.T) {
 		t.Errorf("install: %v %v %v", err, *steps, *closed)
 	}
 	// Answered OK but the socket never answers: not a success.
+	// The wait is measured on the clock, not by counting sleeps.
 	sleeps := 0
+	clock := time.Unix(1000, 0)
 	// A wait that never ends would answer here instead of hanging.
 	c, _, _ = newC("OK\n", nil, func() bool { return sleeps > 50 })
-	c.Sleep = func(time.Duration) { sleeps++ }
+	c.Now = func() time.Time { return clock }
+	c.Sleep = func(d time.Duration) { sleeps++; clock = clock.Add(d) }
 	if err := c.Install(SystemApplications); !errors.Is(err, ErrNotListening) || sleeps != 3 {
 		t.Errorf("not listening: %v after %d sleeps", err, sleeps)
+	}
+	// A sleep that overshoots ends the wait at once: 10 s elapsed >= 3 s.
+	sleeps = 0
+	c.Sleep = func(time.Duration) { sleeps++; clock = clock.Add(10 * time.Second) }
+	if err := c.Install(SystemApplications); !errors.Is(err, ErrNotListening) || sleeps != 1 {
+		t.Errorf("slow sleeps: %v after %d sleeps", err, sleeps)
+	}
+	// Answering just inside the window still succeeds (2 s < 3 s).
+	sleeps = 0
+	c.Available = func() bool { return sleeps == 2 }
+	c.Sleep = func(d time.Duration) { sleeps++; clock = clock.Add(d) }
+	if err := c.Install(SystemApplications); err != nil {
+		t.Errorf("answer inside the window: %v", err)
 	}
 	// The socket answers late.
 	calls := 0

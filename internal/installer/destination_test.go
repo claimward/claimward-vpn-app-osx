@@ -109,9 +109,27 @@ func TestRemoveApp(t *testing.T) {
 }
 
 func TestDestinations(t *testing.T) {
-	ds := Destinations("/Users/me")
-	if len(ds) != 2 || ds[0].Dir != SystemApplications || ds[1].Dir != "/Users/me/Applications" {
-		t.Errorf("Destinations = %v", ds)
+	home := t.TempDir()
+	// ~/Applications is offered only when it exists as a folder.
+	ds := Destinations(home)
+	if len(ds) != 1 || ds[0].Dir != SystemApplications {
+		t.Errorf("without ~/Applications: %v", ds)
+	}
+	if err := os.WriteFile(filepath.Join(home, "Applications"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if ds := Destinations(home); len(ds) != 1 {
+		t.Errorf("a file named Applications: %v", ds)
+	}
+	if err := os.Remove(filepath.Join(home, "Applications")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(home, "Applications"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ds = Destinations(home)
+	if len(ds) != 2 || ds[0].Dir != SystemApplications || ds[1].Dir != filepath.Join(home, "Applications") {
+		t.Errorf("with ~/Applications: %v", ds)
 	}
 	if ds := Destinations(""); len(ds) != 1 {
 		t.Errorf("without a home: %v", ds)
@@ -227,11 +245,11 @@ func TestControllerDestinations(t *testing.T) {
 	if err := c.Uninstall("/Users/me/Applications"); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(calls, "|"); got != "start "+ActionUninstall+"|remove /Users/me/Applications" {
+	if got := strings.Join(calls, "|"); got != "start "+ActionUninstallHelper+"|remove /Users/me/Applications" {
 		t.Errorf("uninstall: %s", got)
 	}
 	calls = nil
-	if err := c.Uninstall(SystemApplications); err != nil || strings.Contains(strings.Join(calls, "|"), "remove") {
+	if err := c.Uninstall(SystemApplications); err != nil || strings.Join(calls, "|") != "start "+ActionUninstall {
 		t.Errorf("system uninstall: %v %v", err, calls)
 	}
 	c.RemoveApp = func(string) error { return errors.New("busy") }

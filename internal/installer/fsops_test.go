@@ -40,9 +40,6 @@ func TestWrappersReportTheRealError(t *testing.T) {
 	if _, err := openFile("t", missing, os.O_RDONLY, 0); err == nil {
 		t.Error("open of a missing path")
 	}
-	if _, err := relPath("t", "/abs", "rel"); err == nil {
-		t.Error("relPath of an absolute and a relative path")
-	}
 	entries, err := os.ReadDir(dir)
 	if err != nil || len(entries) == 0 {
 		t.Fatal(entries, err)

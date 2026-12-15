@@ -5,6 +5,8 @@ package main
 import (
 	"bytes"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -196,7 +198,15 @@ func TestSize(t *testing.T) {
 func TestWizardSteps(t *testing.T) {
 	q := &ui.Queue{}
 	act := &fakeActions{}
-	w := newWindow(act, func() {}, q, testOptions())
+	// ~/Applications is offered only when it exists.
+	home := t.TempDir()
+	if err := os.Mkdir(filepath.Join(home, "Applications"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opts := testOptions()
+	opts.Home = home
+	userApps := filepath.Join(home, "Applications")
+	w := newWindow(act, func() {}, q, opts)
 	w.Resize(680, 440, 1)
 
 	// Introduction: the current step is marked, Back does nothing.
@@ -219,7 +229,7 @@ func TestWizardSteps(t *testing.T) {
 		t.Fatalf("free space label = %q", got)
 	}
 	w.selectChoice(1)
-	if got := w.destination(); got != "/Users/me/Applications" || !strings.HasPrefix(w.radios[1].Label().Get(), "(x)") || !strings.HasPrefix(w.radios[0].Label().Get(), "( )") {
+	if got := w.destination(); got != userApps || !strings.HasPrefix(w.radios[1].Label().Get(), "(x)") || !strings.HasPrefix(w.radios[0].Label().Get(), "( )") {
 		t.Fatalf("home choice: %q, %q %q", got, w.radios[0].Label().Get(), w.radios[1].Label().Get())
 	}
 	w.goBack()
@@ -237,10 +247,10 @@ func TestWizardSteps(t *testing.T) {
 	if w.cur != stepSummary || w.busy || !w.ok || w.next.Label().Get() != "Close" {
 		t.Fatalf("summary: step %d busy %v ok %v", w.cur, w.busy, w.ok)
 	}
-	if got := act.got(); got != "install /Users/me/Applications" {
+	if got := act.got(); got != "install "+userApps {
 		t.Fatalf("calls = %q", got)
 	}
-	if got := w.summary.Text().Get(); !strings.Contains(got, "/Users/me/Applications") {
+	if got := w.summary.Text().Get(); !strings.Contains(got, userApps) {
 		t.Fatalf("summary = %q", got)
 	}
 	quit := false
@@ -295,6 +305,42 @@ func TestWizardTypingSelectsAndFillsOther(t *testing.T) {
 	}
 	if got := w.freeLabel.Text().Get(); !strings.Contains(got, "/Volumes/") {
 		t.Fatalf("free label = %q", got)
+	}
+}
+
+// Typing selects "another folder" without any other gesture: the install must
+// go where the person typed, not to the radio that was selected before.
+func TestWizardTypingAloneSelectsOther(t *testing.T) {
+	q := &ui.Queue{}
+	act := &fakeActions{}
+	w := newWindow(act, nil, q, testOptions())
+	w.Resize(680, 440, 1)
+	w.goNext()
+	w.Frame()
+	if w.choice != 0 {
+		t.Fatalf("initial choice %d", w.choice)
+	}
+	b := w.other.Bounds()
+	// A click elsewhere than the entry changes nothing.
+	w.MouseDown(b.X+b.W+500, b.Y+b.H+500)
+	if w.choice != 0 {
+		t.Fatalf("a click outside the entry selected %d", w.choice)
+	}
+	w.MouseDown(b.X+5, b.Y+5) // focus only, no selectChoice call
+	if w.choice != len(w.choices) {
+		t.Fatalf("a click on the entry left choice %d", w.choice)
+	}
+	w.selectChoice(0)
+	for _, r := range "/Users/me/Tools" {
+		w.Key("", r)
+	}
+	if w.choice != len(w.choices) || w.destination() != "/Users/me/Tools" {
+		t.Fatalf("typing left choice %d, destination %q", w.choice, w.destination())
+	}
+	w.goNext()
+	wait(q, w)
+	if got := act.got(); got != "install /Users/me/Tools" {
+		t.Fatalf("calls = %q", got)
 	}
 }
 

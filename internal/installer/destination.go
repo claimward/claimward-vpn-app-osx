@@ -5,6 +5,7 @@ package installer
 import (
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -20,12 +21,16 @@ type Destination struct {
 	Dir  string
 }
 
-// Destinations lists the choices: the system's Applications folder and the
-// one in the person's home. A third, "another folder", is typed in.
+// Destinations lists the choices: the system's Applications folder and, when
+// it exists (a new account has none), the one in the person's home. A third,
+// "another folder", is typed in.
 func Destinations(home string) []Destination {
 	ds := []Destination{{"Applications (all users)", SystemApplications}}
 	if home != "" {
-		ds = append(ds, Destination{"Applications in your home folder", filepath.Join(home, "Applications")})
+		mine := filepath.Join(home, "Applications")
+		if fi, err := os.Lstat(mine); err == nil && fi.IsDir() {
+			ds = append(ds, Destination{"Applications in your home folder", mine})
+		}
 	}
 	return ds
 }

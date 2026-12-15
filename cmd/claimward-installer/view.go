@@ -432,7 +432,12 @@ func (w *window) event(ev toolkit.Event) {
 	w.dirty.Store(true)
 }
 
-func (w *window) MouseDown(x, y int) { w.event(toolkit.Event{Kind: toolkit.EventClick, X: x, Y: y}) }
+func (w *window) MouseDown(x, y int) {
+	w.event(toolkit.Event{Kind: toolkit.EventClick, X: x, Y: y})
+	if !w.busy && w.clickedOther(x, y) && w.choice != len(w.choices) {
+		w.selectChoice(len(w.choices))
+	}
+}
 func (w *window) MouseMove(x, y int) {
 	w.event(toolkit.Event{Kind: toolkit.EventMouseMove, X: x, Y: y})
 }
@@ -445,14 +450,32 @@ func (w *window) Key(name string, r rune) {
 	if w.busy {
 		return
 	}
+	before := w.other.Value()
 	if r >= 0x20 && r != 0x7f {
 		w.event(toolkit.Event{Kind: toolkit.EventChar, Code: string(r)})
 	} else {
 		w.event(toolkit.Event{Kind: toolkit.EventKeyDown, Code: name})
 	}
-	if w.cur == stepDestination && w.choice == len(w.choices) {
+	if w.cur != stepDestination {
+		return
+	}
+	switch {
+	case w.other.Value() != before && w.choice != len(w.choices):
+		// The text changed: the person is typing a folder, so it is the choice.
+		w.selectChoice(len(w.choices))
+	case w.choice == len(w.choices):
 		w.refreshFree()
 	}
+}
+
+// clickedOther reports whether a click at (x, y) is on the "another folder"
+// entry of the visible destination step.
+func (w *window) clickedOther(x, y int) bool {
+	if w.cur != stepDestination {
+		return false
+	}
+	b := w.other.Bounds()
+	return x >= b.X && x < b.X+b.W && y >= b.Y && y < b.Y+b.H
 }
 
 // theme is a plain light theme: an installer needs no brand skin.

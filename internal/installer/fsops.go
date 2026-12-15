@@ -71,7 +71,7 @@ func removeAll(op, path string) error {
 }
 
 func rename(op, from, to string) error {
-	if err := os.Rename(from, to); err != nil {
+	if err := osRename(from, to); err != nil {
 		return err
 	}
 	return failed(op, to)
@@ -93,12 +93,51 @@ func writeTo(op string, f *os.File, b []byte) error {
 	return failed(op, f.Name())
 }
 
-func relPath(op, base, target string) (string, error) {
-	rel, err := filepath.Rel(base, target)
+// osRename is replaced by a test to make a rename cross a volume.
+var osRename = os.Rename
+
+// openRoot opens dir as a root that no path inside it can leave.
+func openRoot(op, dir string) (*os.Root, error) {
+	r, err := os.OpenRoot(dir)
 	if err != nil {
-		return rel, err
+		return r, err
 	}
-	return rel, failed(op, target)
+	return r, failed(op, dir)
+}
+
+// rootStat is the root's own directory, as the opened descriptor sees it.
+func rootStat(op string, r *os.Root) (fs.FileInfo, error) {
+	fi, err := r.Stat(".")
+	if err != nil {
+		return fi, err
+	}
+	return fi, failed(op, r.Name())
+}
+
+// rootOpen opens name inside r; a path that leaves r is an error.
+func rootOpen(op string, r *os.Root, name string, flag int) (*os.File, error) {
+	f, err := r.OpenFile(name, flag, 0)
+	if err != nil {
+		return f, err
+	}
+	return f, failed(op, f.Name())
+}
+
+// statOpen is fstat: the file the descriptor is, whatever the path now names.
+func statOpen(op string, f *os.File) (fs.FileInfo, error) {
+	fi, err := f.Stat()
+	if err != nil {
+		return fi, err
+	}
+	return fi, failed(op, f.Name())
+}
+
+func readDirOpen(op string, f *os.File) ([]fs.DirEntry, error) {
+	es, err := f.ReadDir(-1)
+	if err != nil {
+		return es, err
+	}
+	return es, failed(op, f.Name())
 }
 
 func entryInfo(op string, d fs.DirEntry) (fs.FileInfo, error) {

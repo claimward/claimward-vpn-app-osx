@@ -24,8 +24,10 @@ type Controller struct {
 	// Available reports whether the helper's socket answers.
 	Available func() bool
 	// Wait is how long the helper has to answer after an install, Every how
-	// often it is asked. Sleep is time.Sleep.
+	// often it is asked, by the clock Now (time.Now when nil): elapsed time,
+	// not a count of sleeps, ends the wait. Sleep is time.Sleep.
 	Wait, Every time.Duration
+	Now         func() time.Time
 	Sleep       func(time.Duration)
 	// Step is told each step as it is reported; may be nil.
 	Step func(string)
@@ -56,22 +58,33 @@ func (c *Controller) Install(dest string) error {
 	if err := c.run(action); err != nil {
 		return err
 	}
-	deadline := time.Duration(0)
+	now := c.Now
+	if now == nil {
+		now = time.Now
+	}
+	start := now()
 	for {
 		if c.Available() {
 			return nil
 		}
-		if deadline >= c.Wait {
+		if now().Sub(start) >= c.Wait {
 			return ErrNotListening
 		}
 		c.Sleep(c.Every)
-		deadline += c.Every
 	}
 }
 
 // Uninstall removes and returns nil only when the helper no longer answers.
+// For the system's Applications folder the privileged part also removes the
+// app there; for a folder of the person's only that folder's app is removed
+// (by the person), and /Applications, which may hold another installation, is
+// left alone.
 func (c *Controller) Uninstall(dest string) error {
-	if err := c.run(ActionUninstall); err != nil {
+	action := ActionUninstall
+	if dest != SystemApplications {
+		action = ActionUninstallHelper
+	}
+	if err := c.run(action); err != nil {
 		return err
 	}
 	if dest != SystemApplications && c.RemoveApp != nil {
