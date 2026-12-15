@@ -376,6 +376,21 @@ func TestWizardOtherEntryIsIgnoredOffTheDestinationStep(t *testing.T) {
 	if w.choice != 0 {
 		t.Errorf("typing off the destination step selected %d", w.choice)
 	}
+	// Nor is the free space of a hidden entry asked for.
+	w.choice = len(w.choices)
+	asked := 0
+	w.opts.Free = func(string) (uint64, error) { asked++; return 1, nil }
+	w.Key("", 'x')
+	if asked != 0 {
+		t.Errorf("typing off the destination step asked for the free space %d times", asked)
+	}
+	w.goNext()
+	w.Frame()
+	w.choice = len(w.choices)
+	w.Key("", 'x')
+	if asked == 0 {
+		t.Error("typing in the entry of the destination step did not refresh the free space")
+	}
 }
 
 func TestWizardFailureAndBack(t *testing.T) {
