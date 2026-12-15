@@ -340,18 +340,23 @@ func (w *window) start(wait, done string, f func() error) {
 		w.queue.Post(func() {
 			w.busy = false
 			w.bar.Indeterminate = false
-			w.ok = err == nil
 			if err != nil {
 				w.bar.SetFraction(0)
-				w.summary.Text().Set(failure(err))
-			} else {
-				w.bar.SetFraction(1)
-				w.summary.Text().Set(done)
+				w.finish(false, failure(err))
+				return
 			}
-			w.set(w.summary.Text().Get())
-			w.show(stepSummary)
+			w.bar.SetFraction(1)
+			w.finish(true, done)
 		})
 	}()
+}
+
+// finish records the outcome and shows the Summary step.
+func (w *window) finish(ok bool, text string) {
+	w.ok = ok
+	w.summary.Text().Set(text)
+	w.set(text)
+	w.show(stepSummary)
 }
 
 // failure words an error for the message line.
