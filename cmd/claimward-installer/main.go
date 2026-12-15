@@ -64,17 +64,41 @@ func run(args []string, euid int, stdout, stderr io.Writer) int {
 // executable is this program's own path with links resolved: the privileged
 // mode derives where Claimward.app is from it, never from an argument.
 func executable() (string, error) {
-	exe, err := os.Executable()
+	exe, err := osExecutable()
 	if err != nil {
 		return "", err
 	}
-	return filepath.EvalSymlinks(exe)
+	return evalSymlinks(exe)
+}
+
+// Seams: tests replace them, so neither the system dialog nor a window is
+// ever opened by a test.
+var (
+	osExecutable = os.Executable
+	evalSymlinks = filepath.EvalSymlinks
+	newAuth      = func() (authRef, error) {
+		r, err := authorization.New()
+		if err != nil {
+			return nil, err
+		}
+		return r, nil
+	}
+	runApp = func(spec application.Spec, cfg application.Config, h application.Handler) error {
+		return application.Run(spec, cfg, h, nil)
+	}
+)
+
+// authRef is the part of *authorization.Ref the installer uses.
+type authRef interface {
+	AcquireAdmin() error
+	Free()
+	Run(tool string, args ...string) (authorization.Pipe, error)
 }
 
 // pipe frees the authorization when the privileged tool's pipe is closed.
 type pipe struct {
 	io.ReadWriteCloser
-	ref *authorization.Ref
+	ref authRef
 }
 
 func (p pipe) Close() error {
@@ -88,7 +112,7 @@ func startPrivileged(action string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	ref, err := authorization.New()
+	ref, err := newAuth()
 	if err != nil {
 		return nil, err
 	}
@@ -117,14 +141,7 @@ func gui() error {
 		// A folder of the person's is filled by this unprivileged process, from
 		// the Claimward.app beside the installer; the privileged part never
 		// receives a path.
-		PlaceApp: func(dir string) error {
-			src, err := installer.SourceApp(exe)
-			if err != nil {
-				return err
-			}
-			_, err = installer.InstallApp(src, dir)
-			return err
-		},
+		PlaceApp:  placeApp(exe),
 		RemoveApp: installer.RemoveApp,
 		Available: func() bool { return helperclient.New("").Available() },
 		Wait:      15 * time.Second,
@@ -135,5 +152,17 @@ func gui() error {
 	w = newWindow(ctl, func() { osExit(0) }, queue, Options{Home: home})
 	spec := application.Spec{Name: "Claimward Installer", Identifier: "com.claimward.installer", Version: version}
 	cfg := application.Config{Title: "Claimward Installer", Width: winWidth, Height: winHeight}
-	return application.Run(spec, cfg, w, nil)
+	return runApp(spec, cfg, w)
+}
+
+// placeApp copies the Claimward.app beside the installer (exe) into dir.
+func placeApp(exe string) func(dir string) error {
+	return func(dir string) error {
+		src, err := installer.SourceApp(exe)
+		if err != nil {
+			return err
+		}
+		_, err = installer.InstallApp(src, dir)
+		return err
+	}
 }

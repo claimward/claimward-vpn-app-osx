@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/claimward/claimward-vpn-app-osx/internal/installer"
 	"github.com/claimward/claimward-vpn-app-osx/internal/ui"
@@ -47,10 +48,89 @@ func testOptions() Options {
 	}
 }
 
+// wait runs the result posted by an action; a result that never comes is a
+// failure, not a hang.
 func wait(q *ui.Queue, w *window) {
+	deadline := time.Now().Add(10 * time.Second)
 	for !q.Pending() {
+		if time.Now().After(deadline) {
+			panic("no result was posted within 10 s")
+		}
+		time.Sleep(time.Millisecond)
 	}
 	w.Frame()
+}
+
+func TestWizardBusyIgnoresEveryInput(t *testing.T) {
+	q := &ui.Queue{}
+	act := &fakeActions{}
+	o := testOptions()
+	o.Validate = func(d string) error { return errors.New("no good: " + d) }
+	w := newWindow(act, nil, q, o)
+	w.Resize(680, 440, 1)
+	w.goNext()
+	w.selectChoice(len(w.choices))
+	w.other.SetText("/x")
+	w.Frame()
+	b := w.other.Bounds()
+	w.MouseDown(b.X+5, b.Y+5) // focus the entry
+	w.busy = true
+	w.Key("", 'Z')
+	w.goBack()
+	w.goNext()
+	w.uninstall()
+	if w.other.Value() != "/x" || w.cur != stepDestination || w.destNote.Text().Get() != "" || act.got() != "" {
+		t.Fatalf("busy window reacted: %q step %d note %q calls %q", w.other.Value(), w.cur, w.destNote.Text().Get(), act.got())
+	}
+	w.busy = false
+	w.cur = stepIntro
+	w.busy = true
+	w.goNext()
+	if w.cur != stepIntro {
+		t.Fatalf("Continue moved a busy window to step %d", w.cur)
+	}
+	w.cur = stepSummary
+	w.goBack()
+	if w.cur != stepSummary {
+		t.Fatalf("Back moved a busy window to step %d", w.cur)
+	}
+}
+
+func TestWizardUninstallRefusals(t *testing.T) {
+	q := &ui.Queue{}
+	act := &fakeActions{}
+	o := testOptions()
+	w := newWindow(act, nil, q, o)
+	// Outside the destination step nothing starts.
+	w.uninstall()
+	if w.busy || w.cur != stepIntro {
+		t.Fatalf("uninstall started on the Introduction: busy %v step %d", w.busy, w.cur)
+	}
+	// An empty "another folder" starts nothing.
+	w.goNext()
+	w.selectChoice(len(w.choices))
+	w.uninstall()
+	if w.busy || w.cur != stepDestination {
+		t.Fatalf("uninstall of no folder started: busy %v step %d", w.busy, w.cur)
+	}
+	// A folder that fails validation starts nothing and says why.
+	w.opts.Validate = func(d string) error { return errors.New("no good: " + d) }
+	w.other.SetText("/y")
+	w.uninstall()
+	if w.busy || !strings.Contains(w.destNote.Text().Get(), "no good: /y") {
+		t.Fatalf("uninstall of a refused folder: busy %v note %q", w.busy, w.destNote.Text().Get())
+	}
+}
+
+func TestWindowPaintsOnlyWhenSomethingChanged(t *testing.T) {
+	w := newWindow(&fakeActions{}, nil, &ui.Queue{}, testOptions())
+	w.Resize(680, 440, 1)
+	if _, _, _, painted := w.Frame(); !painted {
+		t.Fatal("the first frame did not paint")
+	}
+	if _, _, _, painted := w.Frame(); painted {
+		t.Fatal("a frame with nothing changed painted again")
+	}
 }
 
 func TestRunOpensTheWindowOnlyWithoutArguments(t *testing.T) {
