@@ -42,7 +42,7 @@ tasks:
     # No sources/generates; see build:app.
 
   build:installer:
-    desc: Build the graphical installer
+    desc: Build the graphical installer without a helper digest (it installs nothing; use bundle:installer)
     cmds:
       - go build -o {{.BIN}}/claimward-installer ./cmd/claimward-installer
 
@@ -119,18 +119,26 @@ tasks:
         silent: true
 
   bundle:installer:
-    desc: Build "Claimward Installer.app" (ad-hoc signed; optional SERVERS=helper.json to bake in the server list)
-    deps: [build:installer]
+    desc: Build "Claimward Installer.app" pinned to the helper of dist/Claimward.app (ad-hoc signed; optional SERVERS=helper.json to bake in the server list)
+    # The installer installs only the helper (and helper.json) whose SHA-256 it
+    # was linked with: the helper is the one `bundle` just signed, so this task
+    # depends on it and not on build:installer.
+    deps: [bundle]
     cmds:
       - cmd: |
           set -e
           APP="dist/Claimward Installer.app"
           rm -rf "$APP"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-          cp bin/claimward-installer "$APP/Contents/MacOS/claimward-installer"
+          HELPER="dist/Claimward.app/Contents/MacOS/{{.HELPER}}"
+          if [ -n "{{.SERVERS}}" ]; then
+            PIN="$(go run ./cmd/pinldflags -helper "$HELPER" -servers "{{.SERVERS}}" -config-out "$APP/Contents/Resources/helper.json")"
+          else
+            PIN="$(go run ./cmd/pinldflags -helper "$HELPER")"
+          fi
+          go build -ldflags "$PIN" -o "$APP/Contents/MacOS/claimward-installer" ./cmd/claimward-installer
           cp deploy/Info.installer.plist "$APP/Contents/Info.plist"
           cp deploy/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-          if [ -n "{{.SERVERS}}" ]; then cp "{{.SERVERS}}" "$APP/Contents/Resources/helper.json"; fi
           # Ad-hoc only: there is no Developer ID, so Gatekeeper asks for a
           # one-time right-click > Open (see README).
           codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || echo "warn: codesign failed (continuing)"

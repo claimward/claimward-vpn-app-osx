@@ -5,7 +5,6 @@
 package installer
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -172,53 +171,4 @@ func (e *Env) copyOpened(in *os.File, dst string, mode fs.FileMode, b *budget) e
 		return err
 	}
 	return e.own(dst)
-}
-
-// mntRdonly is MNT_RDONLY (darwin, <sys/mount.h>) and ST_RDONLY (linux): the
-// volume is mounted read-only.
-const mntRdonly = 0x1
-
-// ownerOf is the owner of a file as recorded in its inode; a test replaces it.
-var ownerOf = func(fi fs.FileInfo) (uint32, bool) {
-	st, ok := fi.Sys().(*syscall.Stat_t)
-	if !ok {
-		return 0, false
-	}
-	return st.Uid, true
-}
-
-// ErrUntrustedSource is a source Claimward.app that a user without
-// administrator rights can change.
-var ErrUntrustedSource = errors.New("installer: Claimward.app is in a place that a user without administrator rights can change: run the installer from the mounted Claimward disk image, without copying it")
-
-// trustSource is what the privileged modes call before they read the source.
-// A test replaces it with a check that accepts.
-var trustSource = checkTrusted
-
-// checkTrusted accepts src only when nothing but root can change it: its
-// volume is mounted read-only, or every entry from src down is owned by root
-// and not writable by its group or by others. A process of an unprivileged user
-// that never knew the administrator's password could otherwise replace the
-// helper before root copies it, and root would run it.
-func checkTrusted(src string) error {
-	var st syscall.Statfs_t
-	if err := statfs(src, &st); err != nil {
-		return fmt.Errorf("installer: %s: %w", src, err)
-	}
-	if uint64(st.Flags)&mntRdonly != 0 {
-		return nil
-	}
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		fi, err := entryInfo("trust.info", d)
-		if err != nil {
-			return err
-		}
-		if uid, ok := ownerOf(fi); !ok || uid != 0 || fi.Mode().Perm()&0o022 != 0 {
-			return fmt.Errorf("%w (%s)", ErrUntrustedSource, path)
-		}
-		return nil
-	})
 }

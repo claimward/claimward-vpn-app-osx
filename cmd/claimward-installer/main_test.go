@@ -376,6 +376,10 @@ func TestWizardOtherEntryIsIgnoredOffTheDestinationStep(t *testing.T) {
 	if w.choice != 0 {
 		t.Errorf("typing off the destination step selected %d", w.choice)
 	}
+	if got := w.other.Value(); got != "" {
+		t.Errorf("typing off the destination step reached the hidden entry: %q", got)
+	}
+	w.Key("Backspace", 0)
 	// Nor is the free space of a hidden entry asked for.
 	w.choice = len(w.choices)
 	asked := 0
@@ -390,6 +394,9 @@ func TestWizardOtherEntryIsIgnoredOffTheDestinationStep(t *testing.T) {
 	w.Key("", 'x')
 	if asked == 0 {
 		t.Error("typing in the entry of the destination step did not refresh the free space")
+	}
+	if got := w.other.Value(); got != "x" {
+		t.Errorf("typing on the destination step did not reach the entry: %q", got)
 	}
 }
 

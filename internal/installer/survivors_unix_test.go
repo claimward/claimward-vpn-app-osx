@@ -18,10 +18,6 @@ type failingReader struct{}
 
 func (failingReader) Read([]byte) (int, error) { return 0, errInjected }
 
-type noSysInfo struct{ fs.FileInfo }
-
-func (noSysInfo) Sys() any { return nil }
-
 // Every wrapper returns the real error of the operation it wraps.
 func TestWrappersReturnTheRealError(t *testing.T) {
 	dir := t.TempDir()
@@ -111,34 +107,6 @@ func TestCopyTreeOfAFileSaysSo(t *testing.T) {
 	}
 }
 
-func TestOwnerOf(t *testing.T) {
-	fi, err := os.Stat(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if uid, ok := ownerOf(fi); !ok || int(uid) != os.Getuid() {
-		t.Errorf("real file: %d %v, want %d true", uid, ok, os.Getuid())
-	}
-	if uid, ok := ownerOf(noSysInfo{fi}); ok || uid != 0 {
-		t.Errorf("no inode: %d %v", uid, ok)
-	}
-}
-
-func TestCheckTrustedReportsAnEntryThatCannotBeRead(t *testing.T) {
-	swapStatfs(t, 0, nil)
-	src := writeApp(t, t.TempDir())
-	fault = func(op, path string) error {
-		if op == "trust.info" {
-			return errInjected
-		}
-		return nil
-	}
-	defer func() { fault = nil }()
-	if err := checkTrusted(src); !errors.Is(err, errInjected) {
-		t.Errorf("%v", err)
-	}
-}
-
 func TestStageFailureStopsNothing(t *testing.T) {
 	var rec recorder
 	e, _ := rec.env(t)
@@ -149,7 +117,7 @@ func TestStageFailureStopsNothing(t *testing.T) {
 		}
 		return nil
 	}
-	err := e.Install(src, nil)
+	err := e.Install(src, "")
 	fault = nil
 	if !errors.Is(err, errInjected) || len(rec.runs) != 0 {
 		t.Errorf("%v %q", err, rec.runs)

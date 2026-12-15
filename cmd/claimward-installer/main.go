@@ -42,6 +42,8 @@ func run(args []string, euid int, stdout, stderr io.Writer) int {
 			return 1
 		}
 		env := &installer.Env{
+			// The digests of the helper this installer was built with.
+			Pin:   installer.BuiltPin(),
 			Chown: os.Lchown,
 			Run: func(prog string, a ...string) ([]byte, error) {
 				return exec.Command(prog, a...).CombinedOutput()

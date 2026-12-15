@@ -96,6 +96,9 @@ func (p Paths) Socket() string { return p.at(socketPath) }
 // Env is what the installer needs from the system.
 type Env struct {
 	Paths Paths
+	// Pin is what root installs: the helper, and the helper.json, whose digests
+	// were built into the installer. Nothing else is installed.
+	Pin Pin
 	// Chown sets the owner without following a symbolic link (os.Lchown).
 	Chown func(path string, uid, gid int) error
 	// NoChown is set only for the copy the person's own process makes into a
@@ -126,29 +129,48 @@ func SourceApp(exe string) (string, error) {
 	if filepath.Base(macos) != "MacOS" || filepath.Base(contents) != "Contents" || !strings.HasSuffix(bundle, ".app") || filepath.Base(bundle) == ".app" {
 		return "", fmt.Errorf("installer: %q is not inside an application bundle", exe)
 	}
+	dir := filepath.Dir(bundle)
 	if strings.Contains(exe, "/AppTranslocation/") {
-		return "", ErrTranslocated
+		// Gatekeeper runs a quarantined, unsigned app from a randomized
+		// read-only mount of itself, where Claimward.app is not beside it:
+		// ask the system where the bundle came from. Nothing about that
+		// answer is trusted: what is installed is the helper whose digest the
+		// installer was built with, wherever the app is found.
+		var err error
+		if dir, err = originalDir(bundle); err != nil {
+			return "", err
+		}
 	}
-	return filepath.Join(filepath.Dir(bundle), AppName), nil
+	return filepath.Join(dir, AppName), nil
 }
 
-// ErrTranslocated is an installer that Gatekeeper moved to a randomized
-// read-only path (App Translocation) when it was opened from a quarantined
-// download: Claimward.app is not beside it there.
-var ErrTranslocated = errors.New("installer: macOS runs this installer from a temporary copy, where Claimward.app is not beside it: open the Claimward disk image and run the installer from it without moving it")
+// mountSource is what the volume of a bundle was mounted from; a test
+// replaces it. A translocated bundle is a mount of the original one.
+var mountSource = bundleMountedFrom
 
-// BundledServers reads the optional server list the installer was built with,
-// Contents/Resources/helper.json of its own bundle, and checks every address.
-func BundledServers(exe string) ([]string, error) {
-	path := filepath.Join(filepath.Dir(filepath.Dir(exe)), "Resources", configName)
-	b, err := readSmall(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
-	}
+// ErrTranslocated is an installer run from a translocated path whose original
+// location could not be found.
+var ErrTranslocated = errors.New("installer: macOS runs this installer from a temporary copy and its original location is not known: right-click the installer in the Finder and choose Open, or run it from the mounted Claimward disk image")
+
+// originalDir is the folder a translocated bundle was opened from.
+func originalDir(bundle string) (string, error) {
+	from, err := mountSource(bundle)
 	if err != nil {
-		return nil, err
+		return "", fmt.Errorf("%w (%v)", ErrTranslocated, err)
 	}
-	return ParseServers(b)
+	if !filepath.IsAbs(from) || filepath.Clean(from) != from || strings.Contains(from, "/AppTranslocation/") {
+		return "", fmt.Errorf("%w (mounted from %q)", ErrTranslocated, from)
+	}
+	if filepath.Base(from) == filepath.Base(bundle) {
+		return filepath.Dir(from), nil
+	}
+	return from, nil
+}
+
+// ConfigPath is the Resources/helper.json of the installer's own bundle, which
+// may not exist: it is copied and checked against the pin, never read as is.
+func ConfigPath(exe string) string {
+	return filepath.Join(filepath.Dir(filepath.Dir(exe)), "Resources", configName)
 }
 
 // ParseServers parses {"servers": [...]} and checks every address as the
@@ -331,19 +353,30 @@ func (e *Env) bootout() {
 // directory only root can reach, and the app and the helper are installed from
 // that private copy; a failure after the daemon was stopped starts the one that
 // was there again.
-func (e *Env) Install(src string, servers []string) error {
-	if err := e.checkSource(src); err != nil {
+func (e *Env) Install(src, cfg string) error {
+	if err := ValidateApp(src); err != nil {
 		return err
 	}
-	e.step("Copying %s", AppName)
-	staged, err := e.stageApp(src)
+	// Whatever happens, the private directory does not outlive the call.
+	defer e.unstage()
+	dir, err := e.newStaging()
 	if err != nil {
 		return err
 	}
-	defer e.unstage()
+	e.step("Copying %s", AppName)
+	staged := filepath.Join(dir, AppName)
+	if err := e.copyTree(src, staged); err != nil {
+		return err
+	}
+	e.step("Verifying the helper")
+	helper := filepath.Join(staged, "Contents", "MacOS", helperName)
+	servers, err := e.verifyStaged(dir, helper, cfg)
+	if err != nil {
+		return err
+	}
 	e.step("Stopping the helper")
 	e.bootout()
-	if err := e.installFiles(filepath.Join(staged, "Contents", "MacOS", helperName), servers); err != nil {
+	if err := e.installFiles(helper, servers); err != nil {
 		return e.restart(err)
 	}
 	e.step("Installing %s in %s", AppName, appDir)
@@ -357,78 +390,59 @@ func (e *Env) Install(src string, servers []string) error {
 // in a folder of their own. The helper is copied to its root-owned place from
 // the validated source and never runs from the person's folder, wherever the
 // app went.
-func (e *Env) InstallHelper(src string, servers []string) error {
-	if err := e.checkSource(src); err != nil {
+func (e *Env) InstallHelper(src, cfg string) error {
+	if err := ValidateApp(src); err != nil {
+		return err
+	}
+	defer e.unstage()
+	dir, err := e.newStaging()
+	if err != nil {
+		return err
+	}
+	e.step("Copying the helper")
+	helper := filepath.Join(dir, helperName)
+	if err := e.stageFile(filepath.Join(src, "Contents", "MacOS", helperName), helper, 0o755, maxTreeBytes); err != nil {
+		return err
+	}
+	e.step("Verifying the helper")
+	servers, err := e.verifyStaged(dir, helper, cfg)
+	if err != nil {
 		return err
 	}
 	e.step("Stopping the helper")
 	e.bootout()
-	if err := e.installFiles(filepath.Join(src, "Contents", "MacOS", helperName), servers); err != nil {
+	if err := e.installFiles(helper, servers); err != nil {
 		return e.restart(err)
 	}
 	return e.startDaemon()
-}
-
-// checkSource accepts a source that is a plain Claimward.app and that only
-// root could have changed.
-func (e *Env) checkSource(src string) error {
-	if err := ValidateApp(src); err != nil {
-		return err
-	}
-	return trustSource(src)
-}
-
-// stageApp copies src into a directory that only root can enter, and returns
-// the copy: root installs from it, never again from src, and never from a path
-// in /Applications that an administrator without the password could replace.
-func (e *Env) stageApp(src string) (string, error) {
-	if err := e.mkdir(filepath.Dir(e.Paths.Staging())); err != nil {
-		return "", err
-	}
-	dir := e.Paths.Staging()
-	if err := removeAll("stage.remove", dir); err != nil {
-		return "", err
-	}
-	if err := mkdir("stage.mkdir", dir, 0o700); err != nil {
-		return "", err
-	}
-	if err := chmod("stage.chmod", dir, 0o700); err != nil {
-		return "", err
-	}
-	if err := e.Chown(dir, 0, 0); err != nil {
-		return "", err
-	}
-	staged := filepath.Join(dir, AppName)
-	if err := e.copyTree(src, staged); err != nil {
-		e.unstage()
-		return "", err
-	}
-	return staged, nil
 }
 
 // unstage removes the private directory, whatever is left in it.
 func (e *Env) unstage() { _ = os.RemoveAll(e.Paths.Staging()) }
 
 // publishApp moves the staged copy to app, replacing what was there. The
-// private directory and /Applications are on the same volume on a Mac; if a
-// rename still cannot cross (EXDEV) the app is copied, from the staged copy
-// that is root's, beside its destination and renamed there.
+// complete new app is first put beside the old one, by a rename (the private
+// directory and /Applications are on the same volume on a Mac) or, if that
+// cannot cross (EXDEV), by a copy from the staged copy that is root's; only
+// then is the old app removed and the new one renamed over it. A failure
+// before that leaves the installed app as it was.
 func (e *Env) publishApp(staged, app string) error {
 	if err := e.mkdir(filepath.Dir(app)); err != nil {
-		return err
-	}
-	if err := removeAll("publish.remove", app); err != nil {
-		return err
-	}
-	err := rename("publish.rename", staged, app)
-	if !errors.Is(err, syscall.EXDEV) {
 		return err
 	}
 	side := filepath.Join(filepath.Dir(app), "."+AppName+".installing")
 	if err := removeAll("publish.remove.side", side); err != nil {
 		return err
 	}
-	if err := e.copyTree(staged, side); err != nil {
+	if err := rename("publish.rename", staged, side); errors.Is(err, syscall.EXDEV) {
+		if err := e.copyTree(staged, side); err != nil {
+			_ = os.RemoveAll(side)
+			return err
+		}
+	} else if err != nil {
+		return err
+	}
+	if err := removeAll("publish.remove", app); err != nil {
 		_ = os.RemoveAll(side)
 		return err
 	}
@@ -566,14 +580,10 @@ func runPrivileged(args []string, exe string, euid int, e *Env) error {
 		if err != nil {
 			return err
 		}
-		servers, err := BundledServers(exe)
-		if err != nil {
-			return err
-		}
 		if args[0] == ActionInstallHelper {
-			return e.InstallHelper(src, servers)
+			return e.InstallHelper(src, ConfigPath(exe))
 		}
-		return e.Install(src, servers)
+		return e.Install(src, ConfigPath(exe))
 	case ActionUninstall:
 		return e.Uninstall()
 	case ActionUninstallHelper:

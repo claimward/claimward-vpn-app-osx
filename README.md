@@ -162,13 +162,17 @@ sudo ./scripts/install-helper.sh https://vpn.example.org   # root LaunchDaemon +
 `task dmg:installer` builds `dist/Claimward-Installer.dmg`, holding
 `Claimward.app` and `Claimward Installer.app`. Set `SERVERS=helper.json` to bake
 the server list into the installer (it is validated before use; an existing
-helper configuration is preserved on upgrade).
+helper configuration is preserved on upgrade). The task builds the installer
+**pinned**: it hashes the signed helper of `dist/Claimward.app` and links the
+SHA-256 into the installer (`go build -ldflags -X`, see `cmd/pinldflags`), with
+that of the `helper.json` it writes. A plain `task build:installer` has no
+digest and installs nothing.
 
 The build is **ad-hoc signed only** (no Developer ID, no notarisation), so
-Gatekeeper blocks the first launch. Open the DMG, then either right-click
-`Claimward Installer` and choose **Open**, or try to open it once and use
-System Settings > Privacy & Security > **Open Anyway**. Do not disable
-Gatekeeper.
+Gatekeeper blocks the first launch. The one documented path for a quarantined
+DMG is: open the DMG, right-click `Claimward Installer` and choose **Open**
+(or try to open it once and use System Settings > Privacy & Security > **Open
+Anyway**). Do not disable Gatekeeper.
 
 The window follows the system Installer: a picture and the list of steps on
 the left (the current one marked), the step on the right, **Go Back** and
@@ -209,25 +213,39 @@ root then installs only the helper, config and plist, taking the helper from the
 link inside, a folder the user controls. The source is refused if it holds
 symlinks, non-regular files, or exceeds file and size caps.
 
-**The source must be one that a user cannot change.** Run the installer from the
-mounted DMG, without copying it anywhere. Before it reads anything, the
-privileged side accepts a `Claimward.app` only if its volume is mounted
-read-only (the DMG) or if every entry from the app down is owned by root and not
-writable by group or others; otherwise it refuses and installs nothing, because
-a process of any local user, which never had the administrator's password, could
-replace the helper before root copies and runs it. The same applies to the
-`/Applications` copy: root first copies the app into a private folder only root
-can enter (`/Library/Application Support/Claimward/.staging`, root:wheel 0700),
-reading every file through an open descriptor (no link followed, regular files
-only, sizes and counts bounded while copying, so a swap after validation reaches
-nothing outside the source), installs the helper and the app from that private
-copy, and renames it into `/Applications`. If the upgrade fails after the old
-helper was stopped, the old helper is started again.
+**Trust anchor: a pinned digest.** What root installs is decided by the SHA-256
+linked into the installer, not by where the files are or who can write there.
+The pin covers the helper executable and `Resources/helper.json`. As root, the
+installer copies both into a private folder only root can enter
+(`/Library/Application Support/Claimward/.staging`, root:wheel 0700), reading
+every file through an open descriptor (no link followed, regular files only,
+sizes and counts bounded while copying), then hashes **that copy**, compares it
+with the pin in constant time and installs from that copy only. A mismatch (the
+helper, or `helper.json`, or a `helper.json` that is missing or that the build
+did not ship) is refused with a clear error and nothing is left behind. A swap
+of the source after it was copied has no effect: the bytes that were hashed are
+the bytes that are installed. The private copy of the app is then renamed into
+`/Applications`; if that rename must cross volumes, the new app is copied
+beside the old one first and the old one is removed only after that copy
+succeeded. If the upgrade fails after the old helper was stopped, the old helper
+is started again. The app itself is not pinned and never runs as root: only the
+helper does.
 
-macOS may run a downloaded installer from a randomized read-only copy (App
-Translocation), where `Claimward.app` is not beside it. The installer detects
-this and asks you to open the DMG and run it from there; copy neither
-application out of the DMG first.
+**Residual risk.** Without a code signature there is nothing to check the
+installer itself against: an installer executable (or DMG) swapped **before** it
+is launched carries its own pin and is not detectable. This is accepted for
+internal use; distribute the DMG over a channel you trust. A Developer ID
+signature would close it.
+
+**App Translocation.** macOS may run a quarantined installer from a randomized
+read-only copy of itself (`/AppTranslocation/`), where `Claimward.app` is not
+beside it. This works: the installer asks the system which path that volume was
+mounted from (`statfs`, `f_mntfromname`) and looks for `Claimward.app` beside
+the original bundle. That lookup has **not been verified on a real translocated
+launch** (only on a VM-less test with a stand-in); if it does not answer, the
+installer says so and asks you to right-click > Open the installer from the
+mounted DMG. Copying `Claimward.app` to the chosen folder also works from a
+translocated source.
 
 **Uninstall** removes the helper, the daemon and the socket. For the
 `/Applications` destination it also removes `/Applications/Claimward.app`; for

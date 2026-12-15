@@ -151,7 +151,7 @@ func TestInstallHelperKeepsAppOutOfRoot(t *testing.T) {
 	rec := &recorder{}
 	e, out := rec.env(t)
 	src := writeApp(t, t.TempDir())
-	if err := e.InstallHelper(src, []string{"https://vpn.example.org"}); err != nil {
+	if err := e.InstallHelper(src, helperConfig(t, e, []string{"https://vpn.example.org"})); err != nil {
 		t.Fatal(err)
 	}
 	// The helper is installed root-owned at its fixed place, from the source.
@@ -176,7 +176,7 @@ func TestInstallHelperKeepsAppOutOfRoot(t *testing.T) {
 	// A bad source is refused before anything is touched.
 	rec2 := &recorder{}
 	e2, _ := rec2.env(t)
-	if err := e2.InstallHelper(filepath.Join(t.TempDir(), "none"), nil); err == nil {
+	if err := e2.InstallHelper(filepath.Join(t.TempDir(), "none"), ""); err == nil {
 		t.Error("a missing source was accepted")
 	}
 	if len(rec2.runs) != 0 || len(rec2.chowns) != 0 {

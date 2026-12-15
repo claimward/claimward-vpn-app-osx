@@ -22,13 +22,10 @@ type recorder struct {
 func (r *recorder) env(t *testing.T) (*Env, *bytes.Buffer) {
 	t.Helper()
 	out := &bytes.Buffer{}
-	// The test's temporary tree is the user's, which the real check refuses;
-	// the tests of that check call checkTrusted and Install with it in place.
-	old := trustSource
-	trustSource = func(string) error { return nil }
-	t.Cleanup(func() { trustSource = old })
 	return &Env{
 		Paths: Paths{Root: t.TempDir()},
+		// writeApp's helper, and no helper.json.
+		Pin: Pin{Helper: hexSum(testHelper)},
 		Chown: func(p string, uid, gid int) error {
 			if uid != 0 || gid != 0 {
 				t.Errorf("chown %s to %d:%d, want 0:0", p, uid, gid)
@@ -97,35 +94,24 @@ func TestParseServers(t *testing.T) {
 	}
 }
 
-func TestBundledServers(t *testing.T) {
-	dir := t.TempDir()
-	exe := filepath.Join(dir, "I.app", "Contents", "MacOS", "i")
-	if got, err := BundledServers(exe); err != nil || got != nil {
-		t.Fatalf("no file: %v, %v", got, err)
+func TestConfigPath(t *testing.T) {
+	got := ConfigPath("/V/I.app/Contents/MacOS/i")
+	if want := "/V/I.app/Contents/Resources/helper.json"; got != want {
+		t.Fatalf("ConfigPath = %q, want %q", got, want)
 	}
-	res := filepath.Join(dir, "I.app", "Contents", "Resources")
-	if err := os.MkdirAll(res, 0o755); err != nil {
+}
+
+// helperConfig writes a helper.json of these servers outside the app and pins
+// e to it; the path is what Install and InstallHelper are given.
+func helperConfig(t *testing.T, e *Env, servers []string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), configName)
+	b := ConfigFile(servers)
+	if err := os.WriteFile(p, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(res, configName), []byte(`{"servers":["https://a.example.org"]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := BundledServers(exe); err != nil || len(got) != 1 {
-		t.Fatalf("BundledServers = %v, %v", got, err)
-	}
-	if err := os.WriteFile(filepath.Join(res, configName), []byte(`{"servers":["http://a.example.org"]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := BundledServers(exe); err == nil {
-		t.Error("a bad bundled server was accepted")
-	}
-	big := bytes.Repeat([]byte(" "), maxConfig+1)
-	if err := os.WriteFile(filepath.Join(res, configName), big, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := BundledServers(exe); err == nil {
-		t.Error("an oversized file was accepted")
-	}
+	e.Pin.Config = hexSum(string(b))
+	return p
 }
 
 func TestValidateApp(t *testing.T) {
@@ -191,7 +177,7 @@ func TestInstall(t *testing.T) {
 	rec := &recorder{}
 	e, out := rec.env(t)
 	src := writeApp(t, t.TempDir())
-	if err := e.Install(src, []string{"https://vpn.example.org"}); err != nil {
+	if err := e.Install(src, helperConfig(t, e, []string{"https://vpn.example.org"})); err != nil {
 		t.Fatal(err)
 	}
 	app := e.Paths.App()
@@ -255,14 +241,14 @@ func TestInstallTwiceKeepsConfigReplacesApp(t *testing.T) {
 	rec := &recorder{}
 	e, _ := rec.env(t)
 	src := writeApp(t, t.TempDir())
-	if err := e.Install(src, []string{"https://one.example.org"}); err != nil {
+	if err := e.Install(src, helperConfig(t, e, []string{"https://one.example.org"})); err != nil {
 		t.Fatal(err)
 	}
 	stale := filepath.Join(e.Paths.App(), "Contents", "stale")
 	if err := os.WriteFile(stale, nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Install(src, []string{"https://two.example.org"}); err != nil {
+	if err := e.Install(src, helperConfig(t, e, []string{"https://two.example.org"})); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(stale); err == nil {
@@ -277,7 +263,8 @@ func TestInstallTwiceKeepsConfigReplacesApp(t *testing.T) {
 	if err := os.MkdirAll(filepath.Dir(staging), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.Install(src, nil); err != nil {
+	e.Pin.Config = ""
+	if err := e.Install(src, ""); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -285,7 +272,7 @@ func TestInstallTwiceKeepsConfigReplacesApp(t *testing.T) {
 func TestInstallEmptyConfig(t *testing.T) {
 	rec := &recorder{}
 	e, _ := rec.env(t)
-	if err := e.Install(writeApp(t, t.TempDir()), nil); err != nil {
+	if err := e.Install(writeApp(t, t.TempDir()), ""); err != nil {
 		t.Fatal(err)
 	}
 	cfg, _ := os.ReadFile(e.Paths.Config())
@@ -298,14 +285,14 @@ func TestInstallFailures(t *testing.T) {
 	// An invalid source.
 	rec := &recorder{}
 	e, _ := rec.env(t)
-	if err := e.Install(filepath.Join(t.TempDir(), "none"), nil); err == nil {
+	if err := e.Install(filepath.Join(t.TempDir(), "none"), ""); err == nil {
 		t.Error("a missing source installed")
 	}
 	// launchctl bootstrap and enable failing, each reported, bootout ignored.
 	for _, verb := range []string{"bootstrap", "enable"} {
 		rec := &recorder{runErr: map[string]error{verb: errors.New("boom"), "bootout": errors.New("not loaded")}}
 		e, _ := rec.env(t)
-		err := e.Install(writeApp(t, t.TempDir()), nil)
+		err := e.Install(writeApp(t, t.TempDir()), "")
 		if err == nil || !strings.Contains(err.Error(), verb) {
 			t.Errorf("%s failing: %v", verb, err)
 		}
@@ -314,7 +301,7 @@ func TestInstallFailures(t *testing.T) {
 	rec = &recorder{}
 	e, _ = rec.env(t)
 	e.Chown = func(string, int, int) error { return errors.New("no chown") }
-	if err := e.Install(writeApp(t, t.TempDir()), nil); err == nil {
+	if err := e.Install(writeApp(t, t.TempDir()), ""); err == nil {
 		t.Error("a failing chown did not stop the install")
 	}
 	// A config that exists but cannot be examined.
@@ -331,7 +318,7 @@ func TestInstallFailures(t *testing.T) {
 	}
 	defer os.Chmod(filepath.Dir(e.Paths.Config()), 0o755)
 	if os.Geteuid() != 0 {
-		if err := e.Install(writeApp(t, t.TempDir()), nil); err == nil {
+		if err := e.Install(writeApp(t, t.TempDir()), ""); err == nil {
 			t.Error("an unreadable configuration directory installed")
 		}
 	}
@@ -340,7 +327,7 @@ func TestInstallFailures(t *testing.T) {
 func TestUninstall(t *testing.T) {
 	rec := &recorder{}
 	e, _ := rec.env(t)
-	if err := e.Install(writeApp(t, t.TempDir()), []string{"https://vpn.example.org"}); err != nil {
+	if err := e.Install(writeApp(t, t.TempDir()), helperConfig(t, e, []string{"https://vpn.example.org"})); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(e.Paths.Socket(), nil, 0o600); err != nil {
@@ -378,9 +365,11 @@ func TestRunPrivileged(t *testing.T) {
 	writeApp(t, dir)
 	exe := filepath.Join(dir, "Installer.app", "Contents", "MacOS", "claimward-installer")
 
+	cfgPin := ""
 	run := func(args []string, euid int) (int, string, *recorder, *Env) {
 		rec := &recorder{}
 		e, out := rec.env(t)
+		e.Pin.Config = cfgPin
 		code := RunPrivileged(args, exe, euid, e)
 		return code, out.String(), rec, e
 	}
@@ -412,12 +401,20 @@ func TestRunPrivileged(t *testing.T) {
 	if err := os.MkdirAll(res, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(res, configName), []byte(`{"servers":["http://x"]}`), 0o644); err != nil {
+	bad := `{"servers":["http://x"]}`
+	if err := os.WriteFile(filepath.Join(res, configName), []byte(bad), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// Not what the installer was built with: refused before it is parsed.
+	if code, out, _, _ := run([]string{ActionInstall}, 0); code != 1 || !strings.Contains(out, "built with") {
+		t.Errorf("unpinned config: %d %q", code, out)
+	}
+	// Pinned but not valid: the parser still refuses it.
+	cfgPin = hexSum(bad)
 	if code, out, _, _ := run([]string{ActionInstall}, 0); code != 1 || !strings.Contains(out, "server") {
 		t.Errorf("bad servers: %d %q", code, out)
 	}
+	cfgPin = ""
 	if err := os.Remove(filepath.Join(res, configName)); err != nil {
 		t.Fatal(err)
 	}

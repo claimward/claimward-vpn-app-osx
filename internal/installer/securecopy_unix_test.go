@@ -14,173 +14,6 @@ import (
 	"testing"
 )
 
-func swapStatfs(t *testing.T, flags uint32, err error) {
-	t.Helper()
-	old := statfs
-	statfs = func(path string, st *syscall.Statfs_t) error {
-		st.Flags = flags
-		return err
-	}
-	t.Cleanup(func() { statfs = old })
-}
-
-func swapOwner(t *testing.T, f func(path string, fi fs.FileInfo) uint32) {
-	t.Helper()
-	old := ownerOf
-	// The seam gets only the info; the name is the key of a test's own map.
-	ownerOf = func(fi fs.FileInfo) (uint32, bool) { return f(fi.Name(), fi), true }
-	t.Cleanup(func() { ownerOf = old })
-}
-
-func TestCheckTrusted(t *testing.T) {
-	src := writeApp(t, t.TempDir())
-	// A tree that only root owns, and nobody else may write.
-	if err := filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return os.Chmod(p, 0o755)
-		}
-		return os.Chmod(p, 0o644)
-	}); err != nil {
-		t.Fatal(err)
-	}
-	root := func(string, fs.FileInfo) uint32 { return 0 }
-
-	// A read-only volume is trusted whoever owns what is on it.
-	swapStatfs(t, mntRdonly, nil)
-	swapOwner(t, func(string, fs.FileInfo) uint32 { return 501 })
-	if err := checkTrusted(src); err != nil {
-		t.Errorf("a read-only volume: %v", err)
-	}
-
-	// Writable volume: everything root-owned and not group/other-writable.
-	swapStatfs(t, 0, nil)
-	swapOwner(t, root)
-	if err := checkTrusted(src); err != nil {
-		t.Errorf("a root-owned tree: %v", err)
-	}
-
-	// The app owned by the user.
-	swapOwner(t, func(string, fs.FileInfo) uint32 { return 501 })
-	if err := checkTrusted(src); !errors.Is(err, ErrUntrustedSource) {
-		t.Errorf("a user-owned tree: %v", err)
-	}
-	// One user-owned file deep in a root-owned tree.
-	swapOwner(t, func(name string, fi fs.FileInfo) uint32 {
-		if name == helperName {
-			return 501
-		}
-		return 0
-	})
-	if err := checkTrusted(src); !errors.Is(err, ErrUntrustedSource) || !strings.Contains(err.Error(), helperName) {
-		t.Errorf("a user-owned helper: %v", err)
-	}
-	// An owner that cannot be read is not root.
-	old := ownerOf
-	ownerOf = func(fs.FileInfo) (uint32, bool) { return 0, false }
-	if err := checkTrusted(src); !errors.Is(err, ErrUntrustedSource) {
-		t.Errorf("an unreadable owner: %v", err)
-	}
-	ownerOf = old
-
-	// Group- and other-writable entries, one bit at a time, are refused; the
-	// owner's own write bit and the read and execute bits are not.
-	swapOwner(t, root)
-	helper := filepath.Join(src, "Contents", "MacOS", helperName)
-	for _, c := range []struct {
-		mode fs.FileMode
-		ok   bool
-	}{
-		{0o755, true}, {0o700, true}, {0o555, true}, {0o775, false}, {0o757, false}, {0o720, false}, {0o702, false},
-	} {
-		if err := os.Chmod(helper, c.mode); err != nil {
-			t.Fatal(err)
-		}
-		if err := checkTrusted(src); (err == nil) != c.ok {
-			t.Errorf("mode %v: %v, want ok=%v", c.mode, err, c.ok)
-		}
-	}
-	// A writable directory is as bad as a writable file.
-	if err := os.Chmod(helper, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	dir := filepath.Join(src, "Contents", "Resources")
-	if err := os.Chmod(dir, 0o777); err != nil {
-		t.Fatal(err)
-	}
-	if err := checkTrusted(src); !errors.Is(err, ErrUntrustedSource) {
-		t.Errorf("a writable folder: %v", err)
-	}
-	if err := os.Chmod(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	// A volume that cannot be examined, and a source that is not there.
-	swapStatfs(t, 0, errInjected)
-	if err := checkTrusted(src); !errors.Is(err, errInjected) {
-		t.Errorf("statfs failure: %v", err)
-	}
-	swapStatfs(t, 0, nil)
-	if err := checkTrusted(filepath.Join(src, "missing")); err == nil {
-		t.Error("a missing source was trusted")
-	}
-}
-
-func TestInstallRefusesAnUntrustedSource(t *testing.T) {
-	for _, mode := range []string{"Install", "InstallHelper"} {
-		var rec recorder
-		e, _ := rec.env(t)
-		trustSource = checkTrusted // the real check, not the accepting stub
-		swapStatfs(t, 0, nil)
-		swapOwner(t, func(string, fs.FileInfo) uint32 { return 501 })
-		src := writeApp(t, t.TempDir())
-		var err error
-		if mode == "Install" {
-			err = e.Install(src, nil)
-		} else {
-			err = e.InstallHelper(src, nil)
-		}
-		if !errors.Is(err, ErrUntrustedSource) {
-			t.Errorf("%s: %v", mode, err)
-		}
-		if len(rec.runs) != 0 || len(rec.chowns) != 0 {
-			t.Errorf("%s: a refused source still ran %q %q", mode, rec.runs, rec.chowns)
-		}
-		if _, err := os.Lstat(e.Paths.Staging()); err == nil {
-			t.Errorf("%s: a refused source was staged", mode)
-		}
-		if _, err := os.Lstat(e.Paths.Helper()); err == nil {
-			t.Errorf("%s: a refused source was installed", mode)
-		}
-
-		// The same tree, on a read-only volume, is installed.
-		swapStatfs(t, mntRdonly, nil)
-		if mode == "Install" {
-			err = e.Install(src, nil)
-		} else {
-			err = e.InstallHelper(src, nil)
-		}
-		if err != nil {
-			t.Errorf("%s on a read-only volume: %v", mode, err)
-		}
-		if _, err := os.Lstat(e.Paths.Helper()); err != nil {
-			t.Errorf("%s: helper missing: %v", mode, err)
-		}
-	}
-}
-
-func TestSourceAppRefusesTranslocation(t *testing.T) {
-	_, err := SourceApp("/private/var/folders/xx/T/AppTranslocation/ABC-123/d/Install Claimward.app/Contents/MacOS/claimward-installer")
-	if !errors.Is(err, ErrTranslocated) {
-		t.Errorf("translocated: %v", err)
-	}
-	if got, err := SourceApp("/Volumes/AppTranslocationX/Install.app/Contents/MacOS/x"); err != nil || got != "/Volumes/AppTranslocationX/Claimward.app" {
-		t.Errorf("a name that only resembles it: %q %v", got, err)
-	}
-}
-
 func setupCopy(t *testing.T) (e *Env, src, dst string) {
 	t.Helper()
 	var rec recorder
@@ -414,7 +247,7 @@ func TestStageIsPrivateAndCleaned(t *testing.T) {
 	var rec recorder
 	e, _ := rec.env(t)
 	src := writeApp(t, t.TempDir())
-	staged, err := e.stageApp(src)
+	dir, err := e.newStaging()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -422,8 +255,12 @@ func TestStageIsPrivateAndCleaned(t *testing.T) {
 	if err != nil || fi.Mode().Perm() != 0o700 {
 		t.Errorf("staging dir: %v %v", fi, err)
 	}
-	if staged != filepath.Join(e.Paths.Staging(), AppName) {
-		t.Errorf("staged = %s", staged)
+	if dir != e.Paths.Staging() {
+		t.Errorf("dir = %s", dir)
+	}
+	staged := filepath.Join(dir, AppName)
+	if err := e.copyTree(src, staged); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(staged, "Contents", "Info.plist")); err != nil {
 		t.Error(err)
@@ -439,7 +276,7 @@ func TestStageIsPrivateAndCleaned(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(e.Paths.Staging(), "old"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.stageApp(src); err != nil {
+	if _, err := e.newStaging(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(e.Paths.Staging(), "old")); err == nil {
@@ -449,14 +286,14 @@ func TestStageIsPrivateAndCleaned(t *testing.T) {
 	if _, err := os.Lstat(e.Paths.Staging()); err == nil {
 		t.Error("unstage left the folder")
 	}
-	// A failed copy leaves nothing staged.
+	// A failed copy leaves nothing staged, whole install included.
 	fault = func(op, path string) error {
 		if op == "copy.open.src" {
 			return errInjected
 		}
 		return nil
 	}
-	_, err = e.stageApp(src)
+	err = e.Install(src, "")
 	fault = nil
 	if !errors.Is(err, errInjected) {
 		t.Errorf("%v", err)
@@ -470,7 +307,7 @@ func TestInstallStagesThenPublishes(t *testing.T) {
 	var rec recorder
 	e, _ := rec.env(t)
 	src := writeApp(t, t.TempDir())
-	if err := e.Install(src, nil); err != nil {
+	if err := e.Install(src, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(e.Paths.App(), "Contents", "Info.plist")); err != nil {
@@ -494,7 +331,7 @@ func TestPublishFallsBackOnEXDEV(t *testing.T) {
 		return old(from, to)
 	}
 	defer func() { osRename = old }()
-	if err := e.Install(src, nil); err != nil {
+	if err := e.Install(src, ""); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(e.Paths.App(), "Contents", "MacOS", helperName)); err != nil {
@@ -524,7 +361,7 @@ func TestFailedUpgradeRestartsTheHelper(t *testing.T) {
 			}
 			return nil
 		}
-		err := e.Install(src, nil)
+		err := e.Install(src, "")
 		fault = nil
 		if !errors.Is(err, errInjected) {
 			t.Errorf("%s: %v", op, err)
@@ -555,7 +392,7 @@ func TestFailedUpgradeRestartsTheHelper(t *testing.T) {
 		}
 		return nil
 	}
-	err := e.InstallHelper(src, nil)
+	err := e.InstallHelper(src, "")
 	fault = nil
 	if !errors.Is(err, errInjected) || len(rec.runs) < 2 || !strings.Contains(rec.runs[len(rec.runs)-2], "bootstrap") && !strings.Contains(rec.runs[len(rec.runs)-1], "enable") {
 		t.Errorf("InstallHelper: %v %q", err, rec.runs)
@@ -563,7 +400,7 @@ func TestFailedUpgradeRestartsTheHelper(t *testing.T) {
 	// A refused source stops nothing.
 	var rec2 recorder
 	e2, _ := rec2.env(t)
-	if err := e2.Install(filepath.Join(t.TempDir(), "none"), nil); err == nil || len(rec2.runs) != 0 {
+	if err := e2.Install(filepath.Join(t.TempDir(), "none"), ""); err == nil || len(rec2.runs) != 0 {
 		t.Errorf("a refused source: %v %q", err, rec2.runs)
 	}
 }

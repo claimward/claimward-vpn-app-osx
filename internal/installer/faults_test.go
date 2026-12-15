@@ -86,33 +86,36 @@ func TestEveryFilesystemFailureIsReported(t *testing.T) {
 			e, _ := r.env(t)
 			chownFaulting(e)
 			src := writeApp(t, t.TempDir())
+			cfg := helperConfig(t, e, servers)
 			arm()
-			return e.Install(src, servers)
+			return e.Install(src, cfg)
 		},
 		"upgrade": func(t *testing.T, arm func()) error {
 			var r recorder
 			e, _ := r.env(t)
 			chownFaulting(e)
 			src := writeApp(t, t.TempDir())
-			if err := e.Install(src, servers); err != nil {
+			cfg := helperConfig(t, e, servers)
+			if err := e.Install(src, cfg); err != nil {
 				t.Fatal(err)
 			}
 			arm()
-			return e.Install(src, servers)
+			return e.Install(src, cfg)
 		},
 		"install helper": func(t *testing.T, arm func()) error {
 			var r recorder
 			e, _ := r.env(t)
 			chownFaulting(e)
 			src := writeApp(t, t.TempDir())
+			cfg := helperConfig(t, e, servers)
 			arm()
-			return e.InstallHelper(src, servers)
+			return e.InstallHelper(src, cfg)
 		},
 		"uninstall": func(t *testing.T, arm func()) error {
 			var r recorder
 			e, _ := r.env(t)
 			chownFaulting(e)
-			if err := e.Install(writeApp(t, t.TempDir()), servers); err != nil {
+			if err := e.Install(writeApp(t, t.TempDir()), helperConfig(t, e, servers)); err != nil {
 				t.Fatal(err)
 			}
 			arm()
@@ -349,10 +352,7 @@ func TestRunPrivilegedReportsItsReasons(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(dir, "Installer.app", "Contents", "Resources", configName), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := BundledServers(exe); err == nil || !strings.Contains(err.Error(), "is a directory") {
-		t.Errorf("unreadable list: %v", err)
-	}
-	if err := runPrivileged([]string{ActionInstall}, exe, 0, e); err == nil || !strings.Contains(err.Error(), "is a directory") {
+	if err := runPrivileged([]string{ActionInstall}, exe, 0, e); err == nil || !strings.Contains(err.Error(), "not a regular file") {
 		t.Errorf("install with an unreadable list: %v", err)
 	}
 }
