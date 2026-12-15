@@ -78,6 +78,7 @@ tasks:
 
   bundle:
     desc: Build a Claimward.app bundle (window, status item and notifications)
+    run: once
     deps: [build]
     cmds:
       - cmd: |
@@ -137,6 +138,8 @@ tasks:
             PIN="$(go run ./cmd/pinldflags -helper "$HELPER")"
           fi
           go build -ldflags "$PIN" -o "$APP/Contents/MacOS/claimward-installer" ./cmd/claimward-installer
+          # The helper-only digest, for dmg:installer to compare against the DMG.
+          go run ./cmd/pinldflags -helper "$HELPER" > "$APP/Contents/Resources/helper.pin"
           cp deploy/Info.installer.plist "$APP/Contents/Info.plist"
           cp deploy/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
           # Ad-hoc only: there is no Developer ID, so Gatekeeper asks for a
@@ -147,7 +150,9 @@ tasks:
 
   dmg:installer:
     desc: Package the installer and Claimward.app into dist/Claimward-Installer.dmg
-    deps: [bundle, bundle:installer]
+    # bundle:installer depends on bundle: naming bundle here too would run it
+    # twice in parallel, and the pin could be taken of a helper being rewritten.
+    deps: [bundle:installer]
     cmds:
       - cmd: |
           set -e
@@ -158,6 +163,18 @@ tasks:
           hdiutil create -volname "Claimward" -srcfolder "$STAGE" \
             -ov -format UDZO -fs HFS+ dist/Claimward-Installer.dmg >/dev/null
           rm -rf "$STAGE"
+          # The helper inside the DMG must be the one the installer is pinned to.
+          MNT="$(mktemp -d)"
+          hdiutil attach -readonly -nobrowse -mountpoint "$MNT" dist/Claimward-Installer.dmg >/dev/null
+          GOT="$(go run ./cmd/pinldflags -helper "$MNT/Claimward.app/Contents/MacOS/{{.HELPER}}" || true)"
+          hdiutil detach "$MNT" >/dev/null
+          WANT="$(cat "dist/Claimward Installer.app/Contents/Resources/helper.pin")"
+          if [ -z "$GOT" ] || [ "$GOT" != "$WANT" ]; then
+            echo "error: the helper in the DMG does not match the installer's pin" >&2
+            echo "  DMG:       $GOT" >&2
+            echo "  installer: $WANT" >&2
+            exit 1
+          fi
           echo "built dist/Claimward-Installer.dmg ($(du -h dist/Claimward-Installer.dmg | cut -f1))"
         silent: true
 

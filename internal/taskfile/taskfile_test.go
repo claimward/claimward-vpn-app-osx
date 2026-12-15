@@ -36,3 +36,30 @@ func TestBuildTasksHaveNoFingerprint(t *testing.T) {
 		t.Fatalf("read %d lines of Taskfile.yml: not the Taskfile", n)
 	}
 }
+
+// bundle must run once however many tasks reach it: dmg:installer named it
+// directly and through bundle:installer, go-task ran both in parallel, and the
+// installer's pin could be taken of a helper the other run was rewriting.
+func TestBundleRunsOnceAndIsNotDoubleDepended(t *testing.T) {
+	b, err := os.ReadFile("../../Taskfile.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var task string
+	var once bool
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "   ") && strings.HasSuffix(line, ":") {
+			task = strings.TrimSpace(line)
+		}
+		l := strings.TrimSpace(line)
+		if task == "bundle:" && l == "run: once" {
+			once = true
+		}
+		if task == "dmg:installer:" && strings.HasPrefix(l, "deps:") && strings.Contains(l, "bundle,") {
+			t.Errorf("dmg:installer lists bundle next to bundle:installer: %q", l)
+		}
+	}
+	if !once {
+		t.Error("task bundle lacks `run: once`")
+	}
+}
