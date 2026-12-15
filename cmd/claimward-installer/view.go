@@ -340,22 +340,24 @@ func (w *window) start(wait, done string, f func() error) {
 		w.queue.Post(func() {
 			w.busy = false
 			w.bar.Indeterminate = false
+			w.ok = false
 			if err != nil {
 				w.bar.SetFraction(0)
-				w.finish(false, failure(err))
+				w.set(failure(err))
+				w.summarise()
 				return
 			}
+			w.ok = true
 			w.bar.SetFraction(1)
-			w.finish(true, done)
+			w.set(done)
+			w.summarise()
 		})
 	}()
 }
 
-// finish records the outcome and shows the Summary step.
-func (w *window) finish(ok bool, text string) {
-	w.ok = ok
-	w.summary.Text().Set(text)
-	w.set(text)
+// summarise shows the last message on the Summary step.
+func (w *window) summarise() {
+	w.summary.Text().Set(w.message.Text().Get())
 	w.show(stepSummary)
 }
 
