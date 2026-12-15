@@ -310,8 +310,13 @@ func TestGuardsInFrontOfNilValues(t *testing.T) {
 	// The unprivileged copy never chowns, and has no Chown to call.
 	noPanic(t, "copy without chown", func() {
 		src, dst := writeApp(t, t.TempDir()), filepath.Join(t.TempDir(), "out")
-		if err := (&Env{NoChown: true}).copyTree(src, dst); err != nil {
+		chowned := 0
+		e := &Env{NoChown: true, Chown: func(string, int, int) error { chowned++; return nil }}
+		if err := e.copyTree(src, dst); err != nil {
 			t.Error(err)
+		}
+		if chowned != 0 {
+			t.Errorf("the unprivileged copy chowned %d files", chowned)
 		}
 	})
 	noPanic(t, "controller without PlaceApp", func() {
@@ -349,6 +354,21 @@ func TestRunPrivilegedReportsItsReasons(t *testing.T) {
 	}
 	if err := runPrivileged([]string{ActionInstall}, exe, 0, e); err == nil || !strings.Contains(err.Error(), "is a directory") {
 		t.Errorf("install with an unreadable list: %v", err)
+	}
+}
+
+func TestCopyTreeReportsTheWalkError(t *testing.T) {
+	src, dst := writeApp(t, t.TempDir()), filepath.Join(t.TempDir(), "out")
+	fault = func(op, path string) error {
+		if op == "copy.walk" {
+			return errInjected
+		}
+		return nil
+	}
+	defer func() { fault = nil }()
+	// The error is the walk's own, not a later one from carrying on with it.
+	if err := (&Env{NoChown: true}).copyTree(src, dst); !errors.Is(err, errInjected) {
+		t.Errorf("%v", err)
 	}
 }
 
