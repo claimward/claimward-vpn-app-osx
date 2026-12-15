@@ -75,9 +75,10 @@ func executable() (string, error) {
 // ever opened by a test.
 var (
 	osExecutable = os.Executable
+	authNew      = authorization.New
 	evalSymlinks = filepath.EvalSymlinks
 	newAuth      = func() (authRef, error) {
-		r, err := authorization.New()
+		r, err := authNew()
 		if err != nil {
 			return nil, err
 		}
