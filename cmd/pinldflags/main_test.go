@@ -6,6 +6,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -92,6 +94,21 @@ func TestRefusals(t *testing.T) {
 	}
 	if _, err := os.Lstat(dst); err == nil {
 		t.Error("a refused run wrote a helper.json")
+	}
+}
+
+// Each refusal says why, so a missing flag is not taken for a missing file.
+func TestRefusalsSayWhy(t *testing.T) {
+	h := write(t, "claimward-helper", "h")
+	dst := filepath.Join(t.TempDir(), "helper.json")
+	var out bytes.Buffer
+	err := run(nil, &out, &out)
+	if err == nil || !strings.Contains(err.Error(), "-helper is required") {
+		t.Errorf("no helper: %v", err)
+	}
+	err = run([]string{"-helper", h, "-servers", filepath.Join(t.TempDir(), "none"), "-config-out", dst}, &out, &out)
+	if !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("missing servers: %v", err)
 	}
 }
 
