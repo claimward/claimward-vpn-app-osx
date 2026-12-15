@@ -491,7 +491,8 @@ func TestController(t *testing.T) {
 	}
 	// Answered OK but the socket never answers: not a success.
 	sleeps := 0
-	c, _, _ = newC("OK\n", nil, no)
+	// A wait that never ends would answer here instead of hanging.
+	c, _, _ = newC("OK\n", nil, func() bool { return sleeps > 50 })
 	c.Sleep = func(time.Duration) { sleeps++ }
 	if err := c.Install(SystemApplications); !errors.Is(err, ErrNotListening) || sleeps != 3 {
 		t.Errorf("not listening: %v after %d sleeps", err, sleeps)

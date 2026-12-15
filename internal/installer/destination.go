@@ -5,7 +5,6 @@ package installer
 import (
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -52,7 +51,7 @@ func ValidateDestination(dir string) error {
 	if real != dir {
 		return fmt.Errorf("installer: destination %q goes through a symbolic link (%s)", dir, real)
 	}
-	fi, err := os.Lstat(dir)
+	fi, err := lstat("dest.lstat", dir)
 	if err != nil {
 		return err
 	}
@@ -86,5 +85,5 @@ func RemoveApp(dir string) error {
 	if err := ValidateDestination(dir); err != nil {
 		return err
 	}
-	return os.RemoveAll(filepath.Join(dir, AppName))
+	return removeAll("remove.app", filepath.Join(dir, AppName))
 }

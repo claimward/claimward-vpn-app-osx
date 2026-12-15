@@ -154,7 +154,7 @@ func ParseServers(b []byte) ([]string, error) {
 }
 
 func readSmall(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	f, err := openFile("read.open", path, os.O_RDONLY, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -173,13 +173,13 @@ func readSmall(path string) ([]byte, error) {
 // link, a device or a socket anywhere in it, too many files or too many bytes,
 // or no app and helper executable.
 func ValidateApp(src string) error {
-	if fi, err := os.Lstat(src); err != nil {
+	if fi, err := lstat("app.lstat", src); err != nil {
 		return err
 	} else if !fi.IsDir() {
 		return fmt.Errorf("installer: %s is not a directory", src)
 	}
 	for _, rel := range []string{"Contents/Info.plist", "Contents/MacOS/" + appExecName, "Contents/MacOS/" + helperName} {
-		fi, err := os.Lstat(filepath.Join(src, rel))
+		fi, err := lstat("app.lstat.part", filepath.Join(src, rel))
 		if err != nil {
 			return fmt.Errorf("installer: %s lacks %s: %w", src, rel, err)
 		}
@@ -188,14 +188,14 @@ func ValidateApp(src string) error {
 		}
 	}
 	files, total := 0, int64(0)
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+	return walkDir("app.walk", src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() {
 			return nil
 		}
-		fi, err := d.Info()
+		fi, err := entryInfo("app.info", d)
 		if err != nil {
 			return err
 		}
@@ -215,22 +215,22 @@ func ValidateApp(src string) error {
 // every file 0755 or 0644 by whether the source is executable, owned by
 // root:wheel, following no link.
 func (e *Env) copyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
+	return walkDir("copy.walk", src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		rel, err := filepath.Rel(src, path)
+		rel, err := relPath("copy.rel", src, path)
 		if err != nil {
 			return err
 		}
 		to := filepath.Join(dst, rel)
 		if d.IsDir() {
-			if err := os.Mkdir(to, 0o755); err != nil {
+			if err := mkdir("copy.mkdir", to, 0o755); err != nil {
 				return err
 			}
 			return e.own(to)
 		}
-		fi, err := d.Info()
+		fi, err := entryInfo("copy.info", d)
 		if err != nil {
 			return err
 		}
@@ -248,12 +248,12 @@ func (e *Env) copyTree(src, dst string) error {
 // copyFile writes a new file, which must not exist, with the given mode and
 // root:wheel as its owner.
 func (e *Env) copyFile(src, dst string, mode fs.FileMode) error {
-	in, err := os.Open(src)
+	in, err := openFile("copy.open.src", src, os.O_RDONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	out, err := openFile("copy.open.dst", dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
@@ -261,10 +261,10 @@ func (e *Env) copyFile(src, dst string, mode fs.FileMode) error {
 		out.Close()
 		return err
 	}
-	if err := out.Close(); err != nil {
+	if err := closeFile("copy.close", out); err != nil {
 		return err
 	}
-	if err := os.Chmod(dst, mode); err != nil {
+	if err := chmod("copy.chmod", dst, mode); err != nil {
 		return err
 	}
 	return e.own(dst)
@@ -285,35 +285,35 @@ func (e *Env) writeFile(dst string, content []byte, mode fs.FileMode) error {
 		return err
 	}
 	tmp := dst + ".tmp"
-	if err := os.RemoveAll(tmp); err != nil {
+	if err := removeAll("write.remove", tmp); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	f, err := openFile("write.open", tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		return err
 	}
-	if _, err := f.Write(content); err != nil {
+	if err := writeTo("write.write", f, content); err != nil {
 		f.Close()
 		return err
 	}
-	if err := f.Close(); err != nil {
+	if err := closeFile("write.close", f); err != nil {
 		return err
 	}
-	if err := os.Chmod(tmp, mode); err != nil {
+	if err := chmod("write.chmod", tmp, mode); err != nil {
 		return err
 	}
 	if err := e.Chown(tmp, 0, 0); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	return rename("write.rename", tmp, dst)
 }
 
 // mkdir makes dir, 0755 root:wheel, when it is missing.
 func (e *Env) mkdir(dir string) error {
-	if _, err := os.Lstat(dir); err == nil {
+	if _, err := lstat("mkdir.probe", dir); err == nil {
 		return nil
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := mkdirAll("mkdir.all", dir, 0o755); err != nil {
 		return err
 	}
 	return e.Chown(dir, 0, 0)
@@ -406,18 +406,18 @@ func (e *Env) placeApp(src, app string) error {
 		}
 	}
 	staging := filepath.Join(filepath.Dir(app), "."+AppName+".installing")
-	if err := os.RemoveAll(staging); err != nil {
+	if err := removeAll("place.remove.staging", staging); err != nil {
 		return err
 	}
 	if err := e.copyTree(src, staging); err != nil {
 		_ = os.RemoveAll(staging)
 		return err
 	}
-	if err := os.RemoveAll(app); err != nil {
+	if err := removeAll("place.remove.app", app); err != nil {
 		_ = os.RemoveAll(staging)
 		return err
 	}
-	return os.Rename(staging, app)
+	return rename("place.rename", staging, app)
 }
 
 // installDaemon puts the helper binary, its configuration and its LaunchDaemon
@@ -432,7 +432,7 @@ func (e *Env) installDaemon(helperSrc string, servers []string) error {
 	}
 
 	e.step("Writing the helper's configuration")
-	if _, err := os.Lstat(e.Paths.Config()); errors.Is(err, fs.ErrNotExist) {
+	if _, err := lstat("config.lstat", e.Paths.Config()); errors.Is(err, fs.ErrNotExist) {
 		cfg, err := ConfigFile(servers)
 		if err != nil {
 			return err
@@ -462,13 +462,13 @@ func (e *Env) installDaemon(helperSrc string, servers []string) error {
 // replaceFile copies src over dst through a temporary file.
 func (e *Env) replaceFile(src, dst string, mode fs.FileMode) error {
 	tmp := dst + ".tmp"
-	if err := os.RemoveAll(tmp); err != nil {
+	if err := removeAll("replace.remove", tmp); err != nil {
 		return err
 	}
 	if err := e.copyFile(src, tmp, mode); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	return rename("replace.rename", tmp, dst)
 }
 
 // Uninstall stops the daemon and removes it, the helper, the socket and the
@@ -479,7 +479,7 @@ func (e *Env) Uninstall() error {
 	e.bootout()
 	e.step("Removing the files")
 	for _, p := range []string{e.Paths.Plist(), e.Paths.Helper(), e.Paths.Socket(), e.Paths.App()} {
-		if err := os.RemoveAll(p); err != nil {
+		if err := removeAll("uninstall.remove", p); err != nil {
 			return err
 		}
 	}
