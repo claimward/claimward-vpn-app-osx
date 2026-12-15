@@ -344,6 +344,40 @@ func TestWizardTypingAloneSelectsOther(t *testing.T) {
 	}
 }
 
+// The entry of "another folder" belongs to the destination step: what happens
+// to it on another step is not a choice.
+func TestWizardOtherEntryIsIgnoredOffTheDestinationStep(t *testing.T) {
+	q := &ui.Queue{}
+	w := newWindow(&fakeActions{}, nil, q, testOptions())
+	w.Resize(680, 440, 1)
+	w.goNext()
+	w.Frame()
+	b := w.other.Bounds()
+	if b.W <= 0 || b.H <= 0 {
+		t.Fatalf("the entry has no bounds: %+v", b)
+	}
+	w.MouseDown(b.X+5, b.Y+5) // focus the entry
+	w.goBack()
+	w.Frame()
+	if w.cur == stepDestination {
+		t.Fatal("Back stayed on the destination step")
+	}
+	w.choice = 0
+	if w.clickedOther(b.X+5, b.Y+5) {
+		t.Error("a click was taken for the entry off the destination step")
+	}
+	w.MouseDown(b.X+5, b.Y+5)
+	if w.choice != 0 {
+		t.Errorf("a click off the destination step selected %d", w.choice)
+	}
+	for _, r := range "abc" {
+		w.Key("", r)
+	}
+	if w.choice != 0 {
+		t.Errorf("typing off the destination step selected %d", w.choice)
+	}
+}
+
 func TestWizardFailureAndBack(t *testing.T) {
 	q := &ui.Queue{}
 	act := &fakeActions{err: errors.New("denied")}
