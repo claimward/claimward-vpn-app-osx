@@ -118,9 +118,10 @@ func TestStageFailureStopsNothing(t *testing.T) {
 		return nil
 	}
 	err := e.Install(src, "")
+	errHelper := e.InstallHelper(src, "")
 	fault = nil
-	if !errors.Is(err, errInjected) || len(rec.runs) != 0 {
-		t.Errorf("%v %q", err, rec.runs)
+	if !errors.Is(err, errInjected) || !errors.Is(errHelper, errInjected) || len(rec.runs) != 0 {
+		t.Errorf("%v %v %q", err, errHelper, rec.runs)
 	}
 }
 

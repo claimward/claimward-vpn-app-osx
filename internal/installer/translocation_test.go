@@ -50,6 +50,7 @@ func TestSourceAppRefusesAnUnusableOriginalLocation(t *testing.T) {
 		err        error
 	}{
 		{"no answer", "", errors.New("statfs: no")},
+		{"an answer with an error", "/Volumes/Claimward", errors.New("statfs: no")},
 		{"empty", "", nil},
 		{"relative", "Downloads", nil},
 		{"unclean", "/Users/me/../you", nil},

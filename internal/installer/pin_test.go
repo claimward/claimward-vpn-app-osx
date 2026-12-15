@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -58,7 +59,7 @@ func TestCheckConfig(t *testing.T) {
 	if err := withCfg.checkConfig(true, sumOf("c2")); !errors.Is(err, ErrPinMismatch) {
 		t.Errorf("another config: %v", err)
 	}
-	if err := withCfg.checkConfig(false, sumOf("")); !errors.Is(err, ErrPinMismatch) {
+	if err := withCfg.checkConfig(false, nil); !errors.Is(err, ErrPinMismatch) || !strings.Contains(err.Error(), "missing") {
 		t.Errorf("a missing config: %v", err)
 	}
 	none := Pin{}
