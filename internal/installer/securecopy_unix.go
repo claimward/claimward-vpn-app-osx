@@ -71,6 +71,13 @@ func (e *Env) copyDir(root *os.Root, rel, dst string, b *budget) error {
 		return err
 	}
 	defer d.Close()
+	fi, err := statOpen("copy.dir.stat", d)
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return fmt.Errorf("installer: %s is not a directory", filepath.Join(root.Name(), rel))
+	}
 	entries, err := readDirOpen("copy.dir.read", d)
 	if err != nil {
 		return err

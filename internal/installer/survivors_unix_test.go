@@ -78,6 +78,31 @@ func TestCopyWriteFaultIsReported(t *testing.T) {
 	}
 }
 
+// A descriptor that is not a folder, whatever the open flags promised, is
+// refused before it is listed.
+func TestCopyDirRefusesADescriptorThatIsNotAFolder(t *testing.T) {
+	e, src, dst := setupCopy(t)
+	plain, err := os.Stat(filepath.Join(src, "Contents", "Info.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := fstat
+	fstat = func(f *os.File) (fs.FileInfo, error) {
+		fi, err := old(f)
+		if err == nil && fi.IsDir() {
+			return plain, nil
+		}
+		return fi, err
+	}
+	defer func() { fstat = old }()
+	if err := e.copyTree(src, dst); err == nil || !strings.Contains(err.Error(), "is not a directory") {
+		t.Errorf("%v", err)
+	}
+	if _, err := os.Lstat(dst); err == nil {
+		t.Error("a destination was made")
+	}
+}
+
 func TestCopyTreeOfAFileSaysSo(t *testing.T) {
 	e, src, _ := setupCopy(t)
 	err := e.copyTree(filepath.Join(src, "Contents", "Info.plist"), filepath.Join(t.TempDir(), "o"))

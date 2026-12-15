@@ -124,9 +124,13 @@ func rootOpen(op string, r *os.Root, name string, flag int) (*os.File, error) {
 	return f, failed(op, f.Name())
 }
 
+// fstat is replaced by a test, to make a descriptor report what the kernel
+// never lets an O_DIRECTORY open report.
+var fstat = (*os.File).Stat
+
 // statOpen is fstat: the file the descriptor is, whatever the path now names.
 func statOpen(op string, f *os.File) (fs.FileInfo, error) {
-	fi, err := f.Stat()
+	fi, err := fstat(f)
 	if err != nil {
 		return fi, err
 	}
