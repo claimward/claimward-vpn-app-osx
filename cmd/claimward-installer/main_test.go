@@ -53,7 +53,30 @@ func wait(q *ui.Queue, w *window) {
 	w.Frame()
 }
 
+func TestRunOpensTheWindowOnlyWithoutArguments(t *testing.T) {
+	old := guiFunc
+	defer func() { guiFunc = old }()
+	opened := 0
+	var fail error
+	guiFunc = func() error { opened++; return fail }
+	var out, errb bytes.Buffer
+	if got := run(nil, 501, &out, &errb); got != 0 || opened != 1 {
+		t.Fatalf("no args: exit %d, opened %d", got, opened)
+	}
+	fail = errors.New("no display")
+	if got := run(nil, 501, &out, &errb); got != 1 || !strings.Contains(errb.String(), "no display") {
+		t.Fatalf("gui failure: exit %d, stderr %q", got, errb.String())
+	}
+	opened = 0
+	if got := run([]string{"x"}, 501, &out, &errb); got != 2 || opened != 0 {
+		t.Fatalf("with args: exit %d, opened %d", got, opened)
+	}
+}
+
 func TestRunRejectsArguments(t *testing.T) {
+	old := guiFunc
+	defer func() { guiFunc = old }()
+	guiFunc = func() error { return nil }
 	var out, errb bytes.Buffer
 	if got := run([]string{"--bogus"}, 501, &out, &errb); got != 2 {
 		t.Fatalf("exit = %d, want 2", got)

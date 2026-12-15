@@ -29,6 +29,9 @@ var version = "dev"
 
 var osExit = os.Exit
 
+// guiFunc opens the window; tests replace it so no window is ever opened.
+var guiFunc = gui
+
 func main() { osExit(run(os.Args[1:], os.Geteuid(), os.Stdout, os.Stderr)) }
 
 func run(args []string, euid int, stdout, stderr io.Writer) int {
@@ -51,7 +54,7 @@ func run(args []string, euid int, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "usage: claimward-installer\n")
 		return 2
 	}
-	if err := gui(); err != nil {
+	if err := guiFunc(); err != nil {
 		fmt.Fprintln(stderr, "claimward-installer:", err)
 		return 1
 	}
