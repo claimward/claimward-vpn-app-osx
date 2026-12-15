@@ -28,18 +28,18 @@ func failed(op, path string) error {
 
 func lstat(op, path string) (fs.FileInfo, error) {
 	fi, err := os.Lstat(path)
-	if err == nil {
-		err = failed(op, path)
+	if err != nil {
+		return fi, err
 	}
-	return fi, err
+	return fi, failed(op, path)
 }
 
 func openFile(op, path string, flag int, perm fs.FileMode) (*os.File, error) {
 	f, err := os.OpenFile(path, flag, perm)
-	if err == nil {
-		err = failed(op, path)
+	if err != nil {
+		return f, err
 	}
-	return f, err
+	return f, failed(op, path)
 }
 
 func mkdir(op, path string, perm fs.FileMode) error {
@@ -95,18 +95,18 @@ func writeTo(op string, f *os.File, b []byte) error {
 
 func relPath(op, base, target string) (string, error) {
 	rel, err := filepath.Rel(base, target)
-	if err == nil {
-		err = failed(op, target)
+	if err != nil {
+		return rel, err
 	}
-	return rel, err
+	return rel, failed(op, target)
 }
 
 func entryInfo(op string, d fs.DirEntry) (fs.FileInfo, error) {
 	fi, err := d.Info()
-	if err == nil {
-		err = failed(op, d.Name())
+	if err != nil {
+		return fi, err
 	}
-	return fi, err
+	return fi, failed(op, d.Name())
 }
 
 // walkDir is filepath.WalkDir. A fault is what the walk reports for its root,

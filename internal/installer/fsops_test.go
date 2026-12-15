@@ -34,6 +34,43 @@ func TestWrappersReportTheRealError(t *testing.T) {
 		t.Error("rename of a missing path")
 	}
 
+	if _, err := lstat("t", missing); err == nil {
+		t.Error("lstat of a missing path")
+	}
+	if _, err := openFile("t", missing, os.O_RDONLY, 0); err == nil {
+		t.Error("open of a missing path")
+	}
+	if _, err := relPath("t", "/abs", "rel"); err == nil {
+		t.Error("relPath of an absolute and a relative path")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) == 0 {
+		t.Fatal(entries, err)
+	}
+	gone := filepath.Join(dir, "gone")
+	if err := os.WriteFile(gone, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err = os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	seen := false
+	for _, d := range entries {
+		if d.Name() == "gone" {
+			seen = true
+			if _, err := entryInfo("t", d); err == nil {
+				t.Error("info of an entry that vanished")
+			}
+		}
+	}
+	if !seen {
+		t.Fatal("entry not listed")
+	}
+
 	locked := filepath.Join(dir, "locked")
 	if err := os.Mkdir(locked, 0o755); err != nil {
 		t.Fatal(err)
