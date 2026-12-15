@@ -3,6 +3,7 @@
 package installer
 
 import (
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -138,6 +139,16 @@ func readDirOpen(op string, f *os.File) ([]fs.DirEntry, error) {
 		return es, err
 	}
 	return es, failed(op, f.Name())
+}
+
+// copyBytes is io.Copy; its error is the copy's, and a fault is reported after
+// the bytes were written.
+func copyBytes(op string, dst io.Writer, src io.Reader) (int64, error) {
+	n, err := io.Copy(dst, src)
+	if err != nil {
+		return n, err
+	}
+	return n, failed(op, "copy")
 }
 
 func entryInfo(op string, d fs.DirEntry) (fs.FileInfo, error) {

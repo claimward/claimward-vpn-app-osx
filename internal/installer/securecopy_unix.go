@@ -71,13 +71,6 @@ func (e *Env) copyDir(root *os.Root, rel, dst string, b *budget) error {
 		return err
 	}
 	defer d.Close()
-	fi, err := statOpen("copy.dir.stat", d)
-	if err != nil {
-		return err
-	}
-	if !fi.IsDir() {
-		return fmt.Errorf("installer: %s is not a directory", filepath.Join(root.Name(), rel))
-	}
 	entries, err := readDirOpen("copy.dir.read", d)
 	if err != nil {
 		return err
@@ -155,7 +148,7 @@ func (e *Env) copyOpened(in *os.File, dst string, mode fs.FileMode, b *budget) e
 	if err != nil {
 		return err
 	}
-	n, err := io.Copy(out, io.LimitReader(in, size+1))
+	n, err := copyBytes("copy.write", out, io.LimitReader(in, size+1))
 	if err != nil {
 		out.Close()
 		return err
@@ -212,7 +205,7 @@ func checkTrusted(src string) error {
 		if err != nil {
 			return err
 		}
-		fi, err := d.Info()
+		fi, err := entryInfo("trust.info", d)
 		if err != nil {
 			return err
 		}
