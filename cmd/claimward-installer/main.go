@@ -104,16 +104,33 @@ func startPrivileged(action string) (io.ReadCloser, error) {
 func gui() error {
 	queue := &ui.Queue{}
 	var w *window
+	exe, err := executable()
+	if err != nil {
+		return err
+	}
+	home, _ := os.UserHomeDir()
 	ctl := &installer.Controller{
-		Start:     startPrivileged,
+		Start: startPrivileged,
+		// A folder of the person's is filled by this unprivileged process, from
+		// the Claimward.app beside the installer; the privileged part never
+		// receives a path.
+		PlaceApp: func(dir string) error {
+			src, err := installer.SourceApp(exe)
+			if err != nil {
+				return err
+			}
+			_, err = installer.InstallApp(src, dir)
+			return err
+		},
+		RemoveApp: installer.RemoveApp,
 		Available: func() bool { return helperclient.New("").Available() },
 		Wait:      15 * time.Second,
 		Every:     500 * time.Millisecond,
 		Sleep:     time.Sleep,
 		Step:      func(s string) { w.Step(s) },
 	}
-	w = newWindow(ctl, func() { osExit(0) }, queue)
+	w = newWindow(ctl, func() { osExit(0) }, queue, Options{Home: home})
 	spec := application.Spec{Name: "Claimward Installer", Identifier: "com.claimward.installer", Version: version}
-	cfg := application.Config{Title: "Claimward Installer", Width: 460, Height: 260}
+	cfg := application.Config{Title: "Claimward Installer", Width: winWidth, Height: winHeight}
 	return application.Run(spec, cfg, w, nil)
 }

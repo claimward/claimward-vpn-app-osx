@@ -170,24 +170,42 @@ Gatekeeper blocks the first launch. Open the DMG, then either right-click
 System Settings > Privacy & Security > **Open Anyway**. Do not disable
 Gatekeeper.
 
-Click **Install**: the system authorisation dialog appears (Touch ID or
-password). The installer then copies `Claimward.app` to `/Applications`
-(root:wheel, so a user cannot swap the privileged helper), writes the
-`com.claimward.helper` LaunchDaemon and starts it. It reports success only once
-the helper answers on `/var/run/claimward-helper.sock`. Re-running upgrades in
-place; **Uninstall** removes both.
+The window follows the system Installer: a picture and the list of steps on
+the left (the current one marked), the step on the right, **Go Back** and
+**Continue** at the bottom right. The steps are Introduction, Destination,
+Install and Summary.
+
+**Destination** chooses where `Claimward.app` goes: `/Applications` (default,
+all users), `~/Applications`, or any other folder whose full path you type. The
+volume and its free space are shown. **Install** then asks for administrator
+rights (system dialog, Touch ID or password), writes the `com.claimward.helper`
+LaunchDaemon and starts it. Success is reported only once the helper answers on
+`/var/run/claimward-helper.sock`. Re-running upgrades in place; **Uninstall
+from this destination** removes the helper, the daemon and the app.
+
+Whatever the destination, the root helper is always copied to
+`/Library/PrivilegedHelperTools/claimward-helper` (root:wheel 0755) and the
+LaunchDaemon points there: it never runs from a folder a user can write.
 
 Check by hand:
 
 ```sh
 launchctl print system/com.claimward.helper
 ls -l /var/run/claimward-helper.sock
-ls -ld /Applications/Claimward.app        # root wheel
+ls -l /Library/PrivilegedHelperTools/claimward-helper   # root wheel
+ls -ld /Applications/Claimward.app                       # root wheel, if chosen
 ```
 
 Security model: the installer re-executes itself as root in a hidden mode that
-takes a single `install` or `uninstall` argument. Destinations are constants; the
-source is the `Claimward.app` next to the installer, refused if it holds
+takes a single fixed argument (`--privileged-install`,
+`--privileged-install-helper` or `--privileged-uninstall`); **no path ever
+crosses the privilege boundary**. For `/Applications`, root copies the app
+(root:wheel, so a user cannot swap it). For any other folder the unprivileged
+process validates the destination (absolute, clean, no NUL, not `/`, no
+symbolic link in the path, an existing folder) and copies the app as the user;
+root then installs only the helper, config and plist, taking the helper from the
+`Claimward.app` beside the installer, so root never writes into, or follows a
+link inside, a folder the user controls. The source is refused if it holds
 symlinks, non-regular files, or exceeds file and size caps. The source is read
 from the read-only DMG mount; a swap between validation and copy is accepted,
 as the caller is already an administrator.

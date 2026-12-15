@@ -50,8 +50,12 @@ var (
 
 // The actions the privileged mode accepts, and its answers on stdout.
 const (
-	ActionInstall   = "--privileged-install"
-	ActionUninstall = "--privileged-uninstall"
+	ActionInstall = "--privileged-install"
+	// ActionInstallHelper is ActionInstall without the app, which the person
+	// has put in a folder of their own. No path crosses the privilege
+	// boundary: root never writes into a folder the person controls.
+	ActionInstallHelper = "--privileged-install-helper"
+	ActionUninstall     = "--privileged-uninstall"
 	// OK ends a successful run's output; a failed run ends with a line that
 	// starts with ErrorPrefix. The tool's exit status does not reach the
 	// caller (Authorization Services does not return it), so this is how the
@@ -87,6 +91,9 @@ type Env struct {
 	Paths Paths
 	// Chown sets the owner without following a symbolic link (os.Lchown).
 	Chown func(path string, uid, gid int) error
+	// NoChown is set only for the copy the person's own process makes into a
+	// folder of theirs: nothing is made root's there, and nothing root runs.
+	NoChown bool
 	// Run runs a program, by absolute path, and returns its combined output.
 	Run func(prog string, args ...string) ([]byte, error)
 	// Out receives the STEP lines.
@@ -221,7 +228,7 @@ func (e *Env) copyTree(src, dst string) error {
 			if err := os.Mkdir(to, 0o755); err != nil {
 				return err
 			}
-			return e.Chown(to, 0, 0)
+			return e.own(to)
 		}
 		fi, err := d.Info()
 		if err != nil {
@@ -260,7 +267,16 @@ func (e *Env) copyFile(src, dst string, mode fs.FileMode) error {
 	if err := os.Chmod(dst, mode); err != nil {
 		return err
 	}
-	return e.Chown(dst, 0, 0)
+	return e.own(dst)
+}
+
+// own makes path root:wheel, except in the unprivileged copy (NoChown), whose
+// files stay the user's own.
+func (e *Env) own(path string) error {
+	if e.NoChown {
+		return nil
+	}
+	return e.Chown(path, 0, 0)
 }
 
 // writeFile replaces dst atomically with content, root:wheel, mode.
@@ -361,8 +377,33 @@ func (e *Env) Install(src string, servers []string) error {
 
 	e.step("Copying %s to %s", AppName, appDir)
 	app := e.Paths.App()
-	if err := e.mkdir(filepath.Dir(app)); err != nil {
+	if err := e.placeApp(src, app); err != nil {
 		return err
+	}
+	// From the copy that is now root's, not from the source again.
+	return e.installDaemon(filepath.Join(app, "Contents", "MacOS", helperName), servers)
+}
+
+// InstallHelper is Install without the app: for a person who put Claimward.app
+// in a folder of their own. The helper is copied to its root-owned place from
+// the validated source and never runs from the person's folder, wherever the
+// app went.
+func (e *Env) InstallHelper(src string, servers []string) error {
+	if err := ValidateApp(src); err != nil {
+		return err
+	}
+	e.step("Stopping the helper")
+	e.bootout()
+	return e.installDaemon(filepath.Join(src, "Contents", "MacOS", helperName), servers)
+}
+
+// placeApp copies src to app through a staging directory beside it, replacing
+// what was there.
+func (e *Env) placeApp(src, app string) error {
+	if !e.NoChown {
+		if err := e.mkdir(filepath.Dir(app)); err != nil {
+			return err
+		}
 	}
 	staging := filepath.Join(filepath.Dir(app), "."+AppName+".installing")
 	if err := os.RemoveAll(staging); err != nil {
@@ -376,16 +417,17 @@ func (e *Env) Install(src string, servers []string) error {
 		_ = os.RemoveAll(staging)
 		return err
 	}
-	if err := os.Rename(staging, app); err != nil {
-		return err
-	}
+	return os.Rename(staging, app)
+}
 
+// installDaemon puts the helper binary, its configuration and its LaunchDaemon
+// in their root-owned places and starts it.
+func (e *Env) installDaemon(helperSrc string, servers []string) error {
 	e.step("Installing the helper")
 	if err := e.mkdir(filepath.Dir(e.Paths.Helper())); err != nil {
 		return err
 	}
-	// From the copy that is now root's, not from the source again.
-	if err := e.replaceFile(filepath.Join(app, "Contents", "MacOS", helperName), e.Paths.Helper(), 0o755); err != nil {
+	if err := e.replaceFile(helperSrc, e.Paths.Helper(), 0o755); err != nil {
 		return err
 	}
 
@@ -466,7 +508,7 @@ func runPrivileged(args []string, exe string, euid int, e *Env) error {
 		return fmt.Errorf("expected one argument, got %d", len(args))
 	}
 	switch args[0] {
-	case ActionInstall:
+	case ActionInstall, ActionInstallHelper:
 		src, err := SourceApp(exe)
 		if err != nil {
 			return err
@@ -474,6 +516,9 @@ func runPrivileged(args []string, exe string, euid int, e *Env) error {
 		servers, err := BundledServers(exe)
 		if err != nil {
 			return err
+		}
+		if args[0] == ActionInstallHelper {
+			return e.InstallHelper(src, servers)
 		}
 		return e.Install(src, servers)
 	case ActionUninstall:

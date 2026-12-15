@@ -486,48 +486,48 @@ func TestController(t *testing.T) {
 	no := func() bool { return false }
 
 	c, steps, closed := newC("STEP a\nOK\n", nil, yes)
-	if err := c.Install(); err != nil || len(*steps) != 1 || !*closed {
+	if err := c.Install(SystemApplications); err != nil || len(*steps) != 1 || !*closed {
 		t.Errorf("install: %v %v %v", err, *steps, *closed)
 	}
 	// Answered OK but the socket never answers: not a success.
 	sleeps := 0
 	c, _, _ = newC("OK\n", nil, no)
 	c.Sleep = func(time.Duration) { sleeps++ }
-	if err := c.Install(); !errors.Is(err, ErrNotListening) || sleeps != 3 {
+	if err := c.Install(SystemApplications); !errors.Is(err, ErrNotListening) || sleeps != 3 {
 		t.Errorf("not listening: %v after %d sleeps", err, sleeps)
 	}
 	// The socket answers late.
 	calls := 0
 	c, _, _ = newC("OK\n", nil, func() bool { calls++; return calls == 3 })
-	if err := c.Install(); err != nil {
+	if err := c.Install(SystemApplications); err != nil {
 		t.Errorf("late socket: %v", err)
 	}
 	// The socket answers although the tool said ERROR: still a failure.
 	c, _, _ = newC("ERROR no\n", nil, yes)
-	if err := c.Install(); err == nil || !strings.Contains(err.Error(), "no") {
+	if err := c.Install(SystemApplications); err == nil || !strings.Contains(err.Error(), "no") {
 		t.Errorf("error: %v", err)
 	}
 	c, _, _ = newC("", errors.New("cancelled"), yes)
-	if err := c.Install(); err == nil {
+	if err := c.Install(SystemApplications); err == nil {
 		t.Error("a cancelled authorization installed")
 	}
 	// A nil Step is allowed.
 	c, _, _ = newC("STEP a\nOK\n", nil, yes)
 	c.Step = nil
-	if err := c.Install(); err != nil {
+	if err := c.Install(SystemApplications); err != nil {
 		t.Error(err)
 	}
 
 	c, _, _ = newC("OK\n", nil, no)
-	if err := c.Uninstall(); err != nil {
+	if err := c.Uninstall(SystemApplications); err != nil {
 		t.Errorf("uninstall: %v", err)
 	}
 	c, _, _ = newC("OK\n", nil, yes)
-	if err := c.Uninstall(); err == nil {
+	if err := c.Uninstall(SystemApplications); err == nil {
 		t.Error("an uninstall whose helper still answers succeeded")
 	}
 	c, _, _ = newC("ERROR x\n", nil, no)
-	if err := c.Uninstall(); err == nil {
+	if err := c.Uninstall(SystemApplications); err == nil {
 		t.Error("a failed uninstall succeeded")
 	}
 }

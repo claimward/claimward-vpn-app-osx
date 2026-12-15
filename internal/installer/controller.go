@@ -17,6 +17,10 @@ type Controller struct {
 	// and returns the pipe of its output. It asks the person (the system's
 	// authorization dialog).
 	Start func(action string) (io.ReadCloser, error)
+	// PlaceApp copies the app into a folder the person owns, unprivileged.
+	PlaceApp func(dest string) error
+	// RemoveApp removes the app from such a folder, unprivileged.
+	RemoveApp func(dest string) error
 	// Available reports whether the helper's socket answers.
 	Available func() bool
 	// Wait is how long the helper has to answer after an install, Every how
@@ -30,10 +34,26 @@ type Controller struct {
 // ErrNotListening is an install that finished but whose helper never answered.
 var ErrNotListening = errors.New("the helper was installed but does not answer on its socket")
 
-// Install installs and returns nil only when the privileged part answered OK
-// and the helper then answered on its socket.
-func (c *Controller) Install() error {
-	if err := c.run(ActionInstall); err != nil {
+// Install installs the app into dest and returns nil only when the privileged
+// part answered OK and the helper then answered on its socket.
+//
+// For SystemApplications the privileged mode copies the app (root:wheel). For
+// any other folder the app is placed first by the unprivileged PlaceApp, which
+// validates dest, and the privileged mode then installs only the helper, from
+// the source app, into the root-owned /Library/PrivilegedHelperTools. No path
+// ever reaches the privileged mode.
+func (c *Controller) Install(dest string) error {
+	action := ActionInstall
+	if dest != SystemApplications {
+		if c.PlaceApp == nil {
+			return errors.New("no way to place the app in " + dest)
+		}
+		if err := c.PlaceApp(dest); err != nil {
+			return err
+		}
+		action = ActionInstallHelper
+	}
+	if err := c.run(action); err != nil {
 		return err
 	}
 	deadline := time.Duration(0)
@@ -50,9 +70,14 @@ func (c *Controller) Install() error {
 }
 
 // Uninstall removes and returns nil only when the helper no longer answers.
-func (c *Controller) Uninstall() error {
+func (c *Controller) Uninstall(dest string) error {
 	if err := c.run(ActionUninstall); err != nil {
 		return err
+	}
+	if dest != SystemApplications && c.RemoveApp != nil {
+		if err := c.RemoveApp(dest); err != nil {
+			return err
+		}
 	}
 	if c.Available() {
 		return errors.New("the helper still answers on its socket")
