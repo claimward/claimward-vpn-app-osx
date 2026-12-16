@@ -50,3 +50,51 @@ func makeSocket(t *testing.T, p string) {
 		t.Fatalf("%s is not a socket: %v", p, err)
 	}
 }
+
+// Off macOS there is no managed directory: SocketDir is "", and an uninstall
+// must neither look at nor remove the root it would otherwise have named.
+func TestNoManagedSocketDir(t *testing.T) {
+	old := socketDir
+	socketDir = ""
+	t.Cleanup(func() { socketDir = old })
+	rec := &recorder{}
+	e, _ := rec.env(t)
+	if got := e.Paths.SocketDir(); got != "" {
+		t.Fatalf("SocketDir() = %q, want empty", got)
+	}
+	keep := filepath.Join(e.Paths.Root, "keep")
+	if err := os.WriteFile(keep, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fault = func(op, path string) error {
+		if op == "uninstall.lstat" && (path == e.Paths.Root || path == "") {
+			return fs.ErrPermission
+		}
+		return nil
+	}
+	defer func() { fault = nil }()
+	if err := e.Uninstall(); err != nil {
+		t.Fatalf("an uninstall without a managed directory looked at the root: %v", err)
+	}
+	if _, err := os.Lstat(keep); err != nil {
+		t.Errorf("the root's content was touched: %v", err)
+	}
+}
+
+// ownerOf reads the uid from the system's stat, and says so when it cannot.
+func TestOwnerOf(t *testing.T) {
+	fi, err := os.Lstat(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if uid, ok := ownerOf(fi); !ok || uid != uint32(os.Getuid()) {
+		t.Errorf("ownerOf = %d, %v; want %d, true", uid, ok, os.Getuid())
+	}
+	if _, ok := ownerOf(noSys{fi}); ok {
+		t.Error("a FileInfo without a system stat was read as owned")
+	}
+}
+
+type noSys struct{ fs.FileInfo }
+
+func (noSys) Sys() any { return nil }

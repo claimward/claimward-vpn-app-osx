@@ -39,13 +39,16 @@ const (
 	configDir  = "/Library/Application Support/Claimward"
 	configName = "helper.json"
 	socketPath = hproto.DefaultSocketPath
-	socketDir  = hproto.ManagedSocketDir
 	// legacySocket is where a helper up to client v0.12.3 put its socket.
 	legacySocket = "/var/run/claimward-helper.sock"
 	launchctl    = "/bin/launchctl"
 	appExecName  = "claimward-app"
 	maxConfig    = 64 << 10
 )
+
+// socketDir is the client's managed socket directory: empty off macOS. A
+// variable so that a test can take the path of a platform without one.
+var socketDir = hproto.ManagedSocketDir
 
 // The bounds on the source tree; variables so that the tests can lower them.
 var (
@@ -613,10 +616,9 @@ func (e *Env) removeSocketFile(p string) error {
 // os.Remove, and the directory with os.Remove: never a recursive removal. A
 // directory that is not empty, or that fails a check, is left in place.
 func (e *Env) removeSocketDir() error {
+	// Off macOS SocketDir is "": Lstat("") is ENOENT, so nothing is touched
+	// (TestNoManagedSocketDir asserts it).
 	dir := e.Paths.SocketDir()
-	if dir == "" {
-		return nil
-	}
 	fi, err := lstat("uninstall.lstat", dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil

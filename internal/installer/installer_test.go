@@ -404,6 +404,7 @@ func TestUninstallSocketDir(t *testing.T) {
 		}
 	})
 	t.Run("a symbolic link is left alone", func(t *testing.T) {
+		ownedBy(t, rootUID) // so that only the "not a directory" check can hold
 		rec := &recorder{}
 		e, _ := rec.env(t)
 		target := t.TempDir()
@@ -505,6 +506,7 @@ func TestUninstallSocketDir(t *testing.T) {
 		}
 	})
 	t.Run("a file in its place is left alone", func(t *testing.T) {
+		ownedBy(t, rootUID) // so that only the "not a directory" check can hold
 		rec := &recorder{}
 		e, _ := rec.env(t)
 		if err := os.MkdirAll(filepath.Dir(e.Paths.SocketDir()), 0o755); err != nil {
