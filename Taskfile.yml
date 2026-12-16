@@ -178,6 +178,22 @@ tasks:
           echo "built dist/Claimward-Installer.dmg ($(du -h dist/Claimward-Installer.dmg | cut -f1))"
         silent: true
 
+  e2e:installer:
+    desc: End-to-end test of the installer DMG in a throwaway Tart VM (log outside the repo)
+    deps: [dmg:installer]
+    cmds:
+      - cmd: |
+          set -e
+          LOGDIR="${E2E_LOGDIR:-../claimward-vpn-app-osx-e2e-logs}"
+          mkdir -p "$LOGDIR"
+          LOG="$LOGDIR/$(date +%Y%m%d-%H%M%S).log"
+          echo "log: $LOG"
+          rc=0
+          E2E_LOGDIR="$LOGDIR" go test -tags e2e -count=1 -v -timeout 40m ./e2e/ >"$LOG" 2>&1 || rc=$?
+          tail -n 40 "$LOG"
+          exit $rc
+        silent: true
+
   test:deploy:
     desc: Deploy-test the DMG in a throwaway macOS Tart VM (install app + helper)
     deps: [dmg]

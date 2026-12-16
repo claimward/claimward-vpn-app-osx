@@ -231,6 +231,13 @@ succeeded. If the upgrade fails after the old helper was stopped, the old helper
 is started again. The app itself is not pinned and never runs as root: only the
 helper does.
 
+`task e2e:installer` runs the built DMG end to end in a throwaway Tart macOS VM
+(pinned image digest, `tart exec`, never on the host): privileged install,
+idempotence, the GUI back-end path, both uninstalls, a pin mismatch and App
+Translocation. It is behind the `e2e` build tag and writes its log outside the
+repository (`../claimward-vpn-app-osx-e2e-logs`, or `E2E_LOGDIR`). It does not
+test the authorization dialog itself (the right is set to allow in the guest).
+
 **Residual risk.** Without a code signature there is nothing to check the
 installer itself against: an installer executable (or DMG) swapped **before** it
 is launched carries its own pin and is not detectable. This is accepted for

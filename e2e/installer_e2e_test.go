@@ -1,0 +1,356 @@
+// SPDX-License-Identifier: BSD-3-Clause
+
+//go:build e2e
+
+// Package e2e runs the macOS installer end to end inside a throwaway Tart
+// macOS VM (it installs a root LaunchDaemon, so never on the host).
+//
+// Run with `task e2e:installer` (builds the DMG first). Environment:
+//
+//	E2E_DMG             DMG to test (default ../dist/Claimward-Installer.dmg)
+//	E2E_LOGDIR          where binaries and the VM console log go
+//	E2E_TIGHTEN_VARRUN  "1": chmod 755 /var/run in the guest first. A
+//	                    DIAGNOSTIC, not stock macOS: see the P1 finding.
+package e2e
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+// pinnedImage is the Tart image, by digest (never a moving tag).
+const pinnedImage = "ghcr.io/cirruslabs/macos-tahoe-base@sha256:65c3133a633fda8753cf1f71f2d55727792d534a2125b0032466563dcc8e58fd"
+
+const (
+	gw       = "/private/tmp/e2e"
+	gmnt     = gw + "/dmg"
+	guestExe = gmnt + "/Claimward Installer.app/Contents/MacOS/claimward-installer"
+	helper   = "/Library/PrivilegedHelperTools/claimward-helper"
+	plist    = "/Library/LaunchDaemons/com.claimward.helper.plist"
+	sock     = "/var/run/claimward-helper.sock"
+	svc      = "system/com.claimward.helper"
+)
+
+func repoRoot(t *testing.T) string {
+	t.Helper()
+	d, err := filepath.Abs("..")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func sha256File(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatalf("read %s: %v", p, err)
+	}
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func TestInstallerE2E(t *testing.T) {
+	root := repoRoot(t)
+	r := &report{t: t}
+	defer r.summary()
+
+	// --- inputs -----------------------------------------------------------
+	dmg := os.Getenv("E2E_DMG")
+	if dmg == "" {
+		dmg = filepath.Join(root, "dist", "Claimward-Installer.dmg")
+	}
+	if _, err := os.Stat(dmg); err != nil {
+		t.Fatalf("DMG %s missing (%v): run `task dmg:installer`", dmg, err)
+	}
+	logdir := os.Getenv("E2E_LOGDIR")
+	if logdir == "" {
+		logdir = filepath.Join(root, "..", "claimward-vpn-app-osx-e2e-logs")
+	}
+	if err := os.MkdirAll(logdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tighten := os.Getenv("E2E_TIGHTEN_VARRUN") == "1"
+	stamp := time.Now().Format("20060102-150405")
+
+	// pin: the same ldflags the installer binary of the DMG was built with.
+	pinB, err := os.ReadFile(filepath.Join(root, "dist", "Claimward Installer.app", "Contents", "Resources", "helper.pin"))
+	if err != nil {
+		t.Fatalf("read helper.pin (run `task dmg:installer`): %v", err)
+	}
+	pin := strings.TrimSpace(string(pinB))
+
+	head := host(t, root, time.Minute, nil, "git", "rev-parse", "HEAD")
+	tv := host(t, root, time.Minute, nil, "tart", "--version")
+	r.logf("git HEAD: %s", strings.TrimSpace(head.out))
+	r.logf("tart: %s", strings.TrimSpace(tv.out))
+	r.logf("image: %s", pinnedImage)
+	hostSum := sha256File(t, dmg)
+	r.logf("DMG: %s sha256=%s", dmg, hostSum)
+	r.logf("pin ldflags: %s", pin)
+	r.logf("E2E_TIGHTEN_VARRUN=%v (stock macOS /var/run is 0775 root:daemon)", tighten)
+
+	// --- host builds: GUI back-end test binary (with the pin) and the probe --
+	bdir := filepath.Join(logdir, "build-"+stamp)
+	if err := os.MkdirAll(bdir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guiTest := filepath.Join(bdir, "gui.test")
+	probe := filepath.Join(bdir, "probe")
+	if x := host(t, root, 10*time.Minute, []string{"CGO_ENABLED=1"}, "go", "test", "-c", "-tags", "e2e", "-ldflags="+pin, "-o", guiTest, "./cmd/claimward-installer"); !x.ok() {
+		t.Fatalf("build gui.test: %s", x)
+	}
+	if x := host(t, root, 10*time.Minute, []string{"GOOS=darwin", "GOARCH=arm64", "CGO_ENABLED=0"}, "go", "build", "-o", probe, "./e2e/probe"); !x.ok() {
+		t.Fatalf("build probe: %s", x)
+	}
+
+	// --- the VM -------------------------------------------------------------
+	name := fmt.Sprintf("claimward-e2e-%d", time.Now().Unix())
+	if x := host(t, root, 30*time.Minute, nil, "tart", "clone", pinnedImage, name); !x.ok() {
+		t.Fatalf("tart clone: %s", x)
+	}
+	var runCmd *exec.Cmd
+	t.Cleanup(func() {
+		host(t, root, 2*time.Minute, nil, "tart", "stop", name)
+		if runCmd != nil && runCmd.Process != nil {
+			done := make(chan struct{})
+			go func() { _ = runCmd.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-time.After(60 * time.Second):
+				_ = runCmd.Process.Kill()
+			}
+		}
+		x := host(t, root, 5*time.Minute, nil, "tart", "delete", name)
+		t.Logf("cleanup: tart delete %s -> %s", name, x)
+	})
+	console, err := os.Create(filepath.Join(logdir, name+"-console.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer console.Close()
+	runCmd = exec.Command("tart", "run", name, "--no-graphics")
+	runCmd.Stdout, runCmd.Stderr = console, console
+	if err := runCmd.Start(); err != nil {
+		t.Fatalf("tart run: %v", err)
+	}
+	g := &vm{t: t, r: r, name: name}
+	ready := false
+	for deadline := time.Now().Add(5 * time.Minute); time.Now().Before(deadline); time.Sleep(5 * time.Second) {
+		if g.shIn(nil, 20*time.Second, "true").ok() {
+			ready = true
+			break
+		}
+	}
+	if !ready {
+		t.Fatalf("guest %s not ready within 5 minutes", name)
+	}
+	sw := g.sh("sw_vers; uname -m; csrutil status; spctl --status; id -un")
+	r.logf("guest:\n%s", sw.out)
+
+	// --- stage files -----------------------------------------------------------
+	g.sh("rm -rf " + gw + " && mkdir -p " + gmnt)
+	if x := g.put(dmg, gw+"/in.dmg", "644"); !x.ok() {
+		t.Fatalf("copy dmg: %s", x)
+	}
+	guestSum := g.sh("shasum -a 256 " + gw + "/in.dmg")
+	r.check("setup: guest DMG sha256 equals host", strings.HasPrefix(guestSum.out, hostSum), guestSum.out+" host="+hostSum)
+	g.put(guiTest, gw+"/gui.test", "755")
+	g.put(probe, gw+"/probe", "755")
+	if x := g.sh("hdiutil attach -readonly -nobrowse -noverify -mountpoint " + gmnt + " " + gw + "/in.dmg"); !x.ok() {
+		t.Fatalf("hdiutil attach: %s", x)
+	}
+	mnt := g.sh("/sbin/mount | grep ' " + gmnt + " '")
+	r.check("setup: DMG mounted read-only", strings.Contains(mnt.out, "read-only"), mnt.out)
+
+	// helpers over the guest state.
+	exe := q(guestExe)
+	installerRun := func(action string) res {
+		return g.shIn(nil, 4*time.Minute, "sudo "+exe+" "+action)
+	}
+	state := func() string { return g.sh("sudo launchctl print " + svc).out }
+	running := func() (bool, string) {
+		out := state()
+		return strings.Contains(out, "state = running") && strings.Contains(out, "pid = "), out
+	}
+	stat := func(p string) string {
+		return strings.TrimSpace(g.sh("stat -f '%Su:%Sg %Lp' " + q(p)).out)
+	}
+	gone := func(paths ...string) (bool, string) {
+		var b strings.Builder
+		all := true
+		for _, p := range paths {
+			x := g.sh("test -e " + q(p) + " -o -L " + q(p))
+			if x.ok() {
+				all = false
+				b.WriteString("PRESENT: " + p + "\n")
+			} else {
+				b.WriteString("absent: " + p + "\n")
+			}
+		}
+		return all, b.String()
+	}
+	reset := func(why string) {
+		g.sh("sudo " + exe + " --privileged-uninstall; sudo launchctl bootout " + svc + "; sudo rm -f " + helper + " " + plist + " " + sock + "; sudo rm -rf /Applications/Claimward.app " + q("/Library/Application Support/Claimward") + " $HOME/Applications; true")
+		g.sh("test -d /var/run && ls -ld /var/run")
+		r.logf("reset guest state (%s)", why)
+	}
+	settle := func() { time.Sleep(14 * time.Second) } // launchd throttles a crash-looping job by 10 s
+	if tighten {
+		x := g.sh("sudo chmod 755 /var/run; ls -ld /var/run")
+		r.logf("DIAGNOSTIC: /var/run tightened to 0755 (not stock): %s", x.out)
+	} else {
+		r.logf("stock /var/run: %s", strings.TrimSpace(g.sh("ls -ld /var/run").out))
+	}
+	pre, pe := gone(helper, plist, sock, "/Applications/Claimward.app")
+	r.check("setup: guest starts with nothing installed", pre, pe)
+
+	// --- P1 ---------------------------------------------------------------------
+	x := installerRun("--privileged-install")
+	r.check("P1 install as root: exit 0 and output ends OK", x.ok() && x.lastLine() == "OK", x.String())
+	r.check("P1 helper binary root:wheel 755", stat(helper) == "root:wheel 755", stat(helper))
+	r.check("P1 LaunchDaemon plist root:wheel 644", stat(plist) == "root:wheel 644", stat(plist))
+	r.check("P1 /Applications/Claimward.app owned root:wheel", strings.HasPrefix(stat("/Applications/Claimward.app"), "root:wheel"), stat("/Applications/Claimward.app"))
+	settle()
+	ok, out := running()
+	r.check("P1 launchctl print: service running with a pid (after 14 s settle)", ok, out)
+	s := g.sh("test -S " + sock + " && ls -l " + sock)
+	r.check("P1 socket "+sock+" present", s.ok(), s.String()+" ; helper log: "+g.sh("sudo tail -n 3 /var/log/claimward-helper.log").out)
+	pr := g.sh(gw + "/probe available")
+	r.check("P1 helper answers (helperclient.Available)", pr.ok(), pr.String())
+
+	// --- P2 ---------------------------------------------------------------------
+	x = installerRun("--privileged-install")
+	r.check("P2 second install: exit 0 and output ends OK", x.ok() && x.lastLine() == "OK", x.String())
+	settle()
+	ok, out = running()
+	r.check("P2 daemon still running after re-install", ok, out)
+
+	// --- P3 ---------------------------------------------------------------------
+	reset("before P3")
+	w := g.sh("sudo security authorizationdb write system.privilege.admin allow")
+	r.logf("NOTE: system.privilege.admin set to allow (%s): the authorization DIALOG itself is therefore NOT tested", strings.TrimSpace(w.out))
+	guiEnv := "E2E_INSTALLER_EXE=" + exe + " "
+	gui := func(mode, dest string) res {
+		return g.shIn(nil, 5*time.Minute, guiEnv+"E2E_MODE="+mode+" E2E_DEST="+q(dest)+" "+gw+"/gui.test -test.v -test.count=1 -test.run TestE2EGUIBackend")
+	}
+	hd := strings.TrimSpace(g.sh("echo $HOME").out)
+	dest := hd + "/Applications"
+	g.sh("mkdir -p " + q(dest))
+	app := hd + "/Applications/Claimward.app"
+	x = gui("install", dest)
+	r.check("P3 Controller.Install (real placeApp + startPrivileged) returns nil", x.ok() && strings.Contains(x.out, "E2E_RESULT mode=install err=<nil>"), x.String())
+	st := g.sh("test -d " + q(app) + " && stat -f '%Su:%Sg' " + q(app))
+	r.check("P3 app placed in ~/Applications, owned by the user (not root)", st.ok() && strings.HasPrefix(strings.TrimSpace(st.out), "admin:"), st.String())
+	r.check("P3 helper binary installed root:wheel 755", stat(helper) == "root:wheel 755", stat(helper))
+	settle()
+	ok, out = running()
+	r.check("P3 helper running", ok, out)
+	a, ae := gone("/Applications/Claimward.app")
+	r.check("P3 /Applications/Claimward.app NOT created by the GUI path", a, ae)
+	x = gui("uninstall", dest)
+	r.check("P3 Controller.Uninstall returns nil", x.ok() && strings.Contains(x.out, "E2E_RESULT mode=uninstall err=<nil>"), x.String())
+	a, ae = gone(helper, plist, sock)
+	r.check("P3 after GUI uninstall: helper, plist, socket gone", a, ae)
+
+	// --- P4 ---------------------------------------------------------------------
+	reset("before P4")
+	installerRun("--privileged-install")
+	x = installerRun("--privileged-uninstall-helper")
+	r.check("P4 uninstall-helper: exit 0 and output ends OK", x.ok() && x.lastLine() == "OK", x.String())
+	a, ae = gone(helper, plist, sock)
+	r.check("P4 helper, plist, socket gone after helper-only uninstall", a, ae)
+	lp := g.sh("sudo launchctl print " + svc)
+	r.check("P4 launchctl print fails (service not loaded)", !lp.ok(), lp.String())
+	ap := g.sh("test -d /Applications/Claimward.app")
+	r.check("P4 helper-only uninstall leaves /Applications/Claimward.app", ap.ok(), ap.String())
+	x = installerRun("--privileged-uninstall")
+	r.check("P4 full uninstall: exit 0 and output ends OK", x.ok() && x.lastLine() == "OK", x.String())
+	a, ae = gone(helper, plist, sock, "/Applications/Claimward.app")
+	r.check("P4 everything gone after full uninstall", a, ae)
+	lp = g.sh("sudo launchctl print " + svc)
+	r.check("P4 launchctl print fails after full uninstall", !lp.ok(), lp.String())
+
+	// --- P5 ---------------------------------------------------------------------
+	reset("before P5")
+	tdir := gw + "/tampered"
+	g.sh("ditto " + gmnt + " " + tdir)
+	th := tdir + "/Claimward.app/Contents/MacOS/claimward-helper"
+	fl := g.sh(gw + "/probe flip " + q(th) + " 1000")
+	r.check("P5 setup: one byte of the bundled helper flipped in a writable copy", fl.ok(), fl.String())
+	same := g.sh("cmp " + q(th) + " " + q(gmnt+"/Claimward.app/Contents/MacOS/claimward-helper"))
+	r.check("P5 setup: tampered helper differs from the original", !same.ok(), same.String())
+	texe := tdir + "/Claimward Installer.app/Contents/MacOS/claimward-installer"
+	x = g.shIn(nil, 4*time.Minute, "sudo "+q(texe)+" --privileged-install")
+	r.check("P5 pin mismatch: output ends ERROR naming the mismatch", x.lastLine() != "OK" && strings.HasPrefix(x.lastLine(), "ERROR") && strings.Contains(x.out, "not the one this installer was built with"), x.String())
+	a, ae = gone(helper, plist, sock, "/Applications/Claimward.app")
+	r.check("P5 nothing installed (no helper, plist, socket, app)", a, ae)
+	lp = g.sh("sudo launchctl print " + svc)
+	r.check("P5 no launchd service", !lp.ok(), lp.String())
+	pdest := gw + "/p5dest"
+	g.sh("mkdir -p " + q(pdest))
+	x = g.shIn(nil, 2*time.Minute, "E2E_INSTALLER_EXE="+q(texe)+" E2E_MODE=place E2E_DEST="+q(pdest)+" "+gw+"/gui.test -test.v -test.count=1 -test.run TestE2EGUIBackend")
+	r.check("P5 unprivileged PrecheckSource path refuses (pinmismatch=true)", !x.ok() && strings.Contains(x.out, "pinmismatch=true"), x.String())
+	a, ae = gone(pdest + "/Claimward.app")
+	r.check("P5 no app placed by the refused GUI path", a, ae)
+
+	// --- P6 ---------------------------------------------------------------------
+	reset("before P6")
+	g.sh("hdiutil detach " + gmnt + " -force")
+	en := g.sh("sudo spctl --global-enable; spctl --status")
+	r.logf("NOTE: Gatekeeper assessments were disabled in the image; enabled for P6 with `spctl --global-enable`: %s", strings.TrimSpace(en.out))
+	g.sh("cp " + gw + "/in.dmg " + gw + "/q.dmg && xattr -w com.apple.quarantine \"0083;$(printf %x $(date +%s));Safari;\" " + gw + "/q.dmg")
+	xa := g.sh("xattr -l " + gw + "/q.dmg")
+	r.check("P6 setup: DMG copy carries com.apple.quarantine", strings.Contains(xa.out, "com.apple.quarantine"), xa.out)
+	g.sh("open " + gw + "/q.dmg")
+	vol := "/Volumes/Claimward"
+	mounted := false
+	for i := 0; i < 30 && !mounted; i++ {
+		mounted = g.sh("test -d " + q(vol+"/Claimward Installer.app")).ok()
+		if !mounted {
+			time.Sleep(2 * time.Second)
+		}
+	}
+	mq := g.sh("/sbin/mount | grep ' " + vol + " '")
+	r.check("P6 quarantined DMG mounted by Launch Services (read-only, quarantine)", mounted && strings.Contains(mq.out, "read-only"), mq.out)
+	g.sh("nohup open " + q(vol+"/Claimward Installer.app") + " >" + gw + "/open.log 2>&1 </dev/null &")
+	var pid, texePath string
+	for i := 0; i < 30 && pid == ""; i++ {
+		time.Sleep(2 * time.Second)
+		pg := g.sh("pgrep -f 'AppTranslocation.*claimward-installer' | head -n 1")
+		pid = strings.TrimSpace(pg.out)
+		if _, err := strconv.Atoi(pid); err != nil {
+			pid = ""
+		}
+	}
+	if pid != "" {
+		texePath = strings.TrimSpace(g.sh("ps -p " + pid + " -o command=").out)
+	}
+	r.check("P6 installer launched through `open` runs from /AppTranslocation/ (no Gatekeeper allow step was needed)", pid != "" && strings.Contains(texePath, "/AppTranslocation/"), "pid="+pid+" path="+texePath+" open.log="+g.sh("cat "+gw+"/open.log").out)
+	if pid == "" {
+		r.skip("P6 SourceApp/mountSource resolution", "installer not translocated, nothing to assert")
+	} else {
+		texeG := texePath
+		if i := strings.Index(texeG, "claimward-installer"); i >= 0 {
+			texeG = texeG[:i+len("claimward-installer")]
+		}
+		p6 := gw + "/p6dest"
+		g.sh("mkdir -p " + q(p6))
+		x = g.shIn(nil, 2*time.Minute, "E2E_INSTALLER_EXE="+q(texeG)+" E2E_MODE=place E2E_DEST="+q(p6)+" "+gw+"/gui.test -test.v -test.count=1 -test.run TestE2EGUIBackend")
+		r.check("P6 translocated installer: placeApp resolves the original DMG folder and places Claimward.app", x.ok() && g.sh("test -d "+q(p6+"/Claimward.app")).ok(), x.String())
+		x = g.shIn(nil, 4*time.Minute, "sudo "+q(texeG)+" --privileged-install-helper")
+		r.check("P6 translocated installer: privileged install-helper ends OK", x.ok() && x.lastLine() == "OK", x.String())
+		x = g.shIn(nil, 4*time.Minute, "sudo "+q(texeG)+" --privileged-uninstall-helper")
+		r.check("P6 translocated installer: privileged uninstall-helper ends OK", x.ok() && x.lastLine() == "OK", x.String())
+		g.sh("kill " + pid)
+	}
+	g.sh("hdiutil detach " + vol + " -force")
+}
