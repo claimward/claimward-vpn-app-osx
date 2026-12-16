@@ -66,8 +66,13 @@ const (
 )
 
 // testPresence reads the exit status of `test -e P -o -L P`: 0 present, 1
-// absent; anything else (tart exec failure, -1, the -2 timeout, 126/127, a dead
-// guest agent) is UNREAD, never "absent".
+// absent; every other code (a stopped VM, 2; -1; the -2 timeout; 126/127) is
+// UNREAD, never "absent".
+//
+// What `tart exec` returns when the guest agent itself fails has NOT been
+// measured. If it exits 1 it reads as "absent", which is why the checks that
+// matter also assert presence first (the install steps) and the log keeps each
+// command's output; any other code is UNREAD.
 func testPresence(code int) presence {
 	switch code {
 	case 0:
@@ -76,6 +81,57 @@ func testPresence(code int) presence {
 		return absent
 	}
 	return unread
+}
+
+// worktreeState reads `git status --porcelain --untracked-files=all
+// --ignore-submodules=none`: clean only when git answered (exit 0) with no
+// output; a dirty tree names how many paths; a git failure is UNREAD. It says
+// whether the tracked and untracked sources equal HEAD, NOT that the DMG (in the
+// gitignored dist/) was built from them: that is dmgBuild's job.
+func worktreeState(code int, out string) string {
+	if code != 0 {
+		return fmt.Sprintf("UNREAD (git status exit %d)", code)
+	}
+	if strings.TrimSpace(out) == "" {
+		return "clean"
+	}
+	paths := strings.Count(strings.TrimRight(out, "\n"), "\n") + 1
+	return fmt.Sprintf("DIRTY (%d paths differ from HEAD)", paths)
+}
+
+// dmgBuild reads dist/Claimward-Installer.dmg.head, written by `task
+// dmg:installer` (cmd/dmgstamp) as "<HEAD> clean|dirty <sha256 of the DMG>",
+// against the HEAD under test and the digest of the DMG about to be run. It
+// returns the sentence for the log and whether the DMG may be trusted to be the
+// code of HEAD; an absent, odd or old two-field stamp is UNREAD, never a pass.
+// "clean" was sampled when the stamp was written: ignored files (go.work) are
+// not covered.
+func dmgBuild(stamp, head, sum string) (string, bool) {
+	f := strings.Fields(stamp)
+	if len(f) == 0 {
+		return "UNREAD (no build stamp: run `task dmg:installer`)", false
+	}
+	if len(f) != 3 || (f[1] != "clean" && f[1] != "dirty") || sum == "" {
+		return fmt.Sprintf("UNREAD (unreadable build stamp %q: it needs HEAD, clean|dirty and the DMG digest)", strings.TrimSpace(stamp)), false
+	}
+	if f[0] != head {
+		return "built from " + f[0] + ", NOT HEAD", false
+	}
+	if f[1] == "dirty" {
+		return "built from HEAD but the worktree was DIRTY at build", false
+	}
+	if f[2] != sum {
+		return "the stamp's DMG digest " + f[2] + " is NOT the DMG's " + sum, false
+	}
+	return "built from HEAD, clean worktree when stamped, DMG digest matches the stamp", true
+}
+
+// dmgSource says where the DMG under test came from.
+func dmgSource(env, def string) string {
+	if env == "" {
+		return "default " + def
+	}
+	return "E2E_DMG override " + env + " (the default would be " + def + ")"
 }
 
 // launchctlPresence reads `launchctl print`: exit 0 is loaded; "Could not find
@@ -178,6 +234,60 @@ func TestResolveLogDir(t *testing.T) {
 func TestClip(t *testing.T) {
 	if clip("  abc  ", 10) != "abc" || clip("abcdef", 3) != "abc ...[clipped]" {
 		t.Error("clip")
+	}
+}
+
+func TestWorktreeState(t *testing.T) {
+	for _, c := range []struct {
+		code int
+		out  string
+		want string
+	}{
+		{0, "", "clean"},
+		{0, "\n", "clean"},
+		{0, " M a.go\n", "DIRTY (1 paths differ from HEAD)"},
+		{0, " M a.go\n?? b\n", "DIRTY (2 paths differ from HEAD)"},
+		{128, "", "UNREAD (git status exit 128)"},
+		{-2, " M a.go\n", "UNREAD (git status exit -2)"},
+	} {
+		if got := worktreeState(c.code, c.out); got != c.want {
+			t.Errorf("worktreeState(%d, %q) = %q, want %q", c.code, c.out, got, c.want)
+		}
+	}
+}
+
+func TestDMGSource(t *testing.T) {
+	if got := dmgSource("", "/r/dist/x.dmg"); got != "default /r/dist/x.dmg" {
+		t.Errorf("default: %q", got)
+	}
+	got := dmgSource("/o/y.dmg", "/r/dist/x.dmg")
+	if !strings.Contains(got, "E2E_DMG override /o/y.dmg") || !strings.Contains(got, "/r/dist/x.dmg") {
+		t.Errorf("override: %q", got)
+	}
+}
+
+func TestDMGBuild(t *testing.T) {
+	const h = "6f10ff1d007e8b35ca884654576c7f5b8794316b"
+	const s = "1111111111111111111111111111111111111111111111111111111111111111"
+	const other = "2222222222222222222222222222222222222222222222222222222222222222"
+	for _, c := range []struct {
+		stamp, head, sum string
+		ok               bool
+		want             string
+	}{
+		{h + " clean " + s + "\n", h, s, true, "built from HEAD, clean worktree when stamped, DMG digest matches the stamp"},
+		{h + " dirty " + s + "\n", h, s, false, "built from HEAD but the worktree was DIRTY at build"},
+		{"deadbeef clean " + s + "\n", h, s, false, "built from deadbeef, NOT HEAD"},
+		{h + " clean " + other + "\n", h, s, false, "the stamp's DMG digest " + other + " is NOT the DMG's " + s},
+		{h + " clean\n", h, s, false, "UNREAD (unreadable build stamp \"" + h + " clean\": it needs HEAD, clean|dirty and the DMG digest)"},
+		{h + " clean " + s + "\n", h, "", false, "UNREAD (unreadable build stamp \"" + h + " clean " + s + "\": it needs HEAD, clean|dirty and the DMG digest)"},
+		{"", h, s, false, "UNREAD (no build stamp: run `task dmg:installer`)"},
+		{"garbage\n", h, s, false, "UNREAD (unreadable build stamp \"garbage\": it needs HEAD, clean|dirty and the DMG digest)"},
+	} {
+		got, ok := dmgBuild(c.stamp, c.head, c.sum)
+		if got != c.want || ok != c.ok {
+			t.Errorf("dmgBuild(%q) = %q, %v; want %q, %v", c.stamp, got, ok, c.want, c.ok)
+		}
 	}
 }
 

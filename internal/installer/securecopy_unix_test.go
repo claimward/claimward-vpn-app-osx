@@ -303,6 +303,46 @@ func TestStageIsPrivateAndCleaned(t *testing.T) {
 	}
 }
 
+// Everything staged lies under Paths.Staging() and nothing lands in the working
+// directory: a staging directory that came back empty would make every join of
+// it a relative path, and the files would be written beside the test.
+func TestStagedFilesStayInTheStagingDir(t *testing.T) {
+	for name, run := range map[string]func(e *Env, src, cfg string) error{
+		"Install":       (*Env).Install,
+		"InstallHelper": (*Env).InstallHelper,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var rec recorder
+			e, _ := rec.env(t)
+			src := writeApp(t, t.TempDir())
+			cfg := helperConfig(t, e, []string{"https://vpn.example.org"})
+			cwd := t.TempDir()
+			t.Chdir(cwd)
+			staged := 0
+			fault = func(op, path string) error {
+				if strings.HasPrefix(path, e.Paths.Staging()+string(filepath.Separator)) {
+					staged++
+				}
+				return nil
+			}
+			t.Cleanup(func() { fault = nil })
+			if err := run(e, src, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if staged == 0 {
+				t.Error("no operation was seen under the staging directory")
+			}
+			left, err := os.ReadDir(cwd)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, d := range left {
+				t.Errorf("the working directory received %s", d.Name())
+			}
+		})
+	}
+}
+
 func TestInstallStagesThenPublishes(t *testing.T) {
 	var rec recorder
 	e, _ := rec.env(t)
@@ -409,6 +449,7 @@ func TestFailedUpgradeRestartsTheHelper(t *testing.T) {
 func TestUninstallHelperKeepsTheApp(t *testing.T) {
 	var rec recorder
 	e, _ := rec.env(t)
+	ownedBy(t, rootUID)
 	makeSocket(t, e.Paths.Socket())
 	for _, p := range []string{e.Paths.Plist(), e.Paths.Helper(), filepath.Join(e.Paths.App(), "Contents", "x")} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

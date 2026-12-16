@@ -62,9 +62,11 @@ func TestInstallerE2E(t *testing.T) {
 	r := &report{t: t}
 	defer r.summary()
 	// --- inputs -----------------------------------------------------------
+	defaultDMG := filepath.Join(root, "dist", "Claimward-Installer.dmg")
 	dmg := os.Getenv("E2E_DMG")
+	dmgFrom := dmgSource(dmg, defaultDMG)
 	if dmg == "" {
-		dmg = filepath.Join(root, "dist", "Claimward-Installer.dmg")
+		dmg = defaultDMG
 	}
 	if _, err := os.Stat(dmg); err != nil {
 		r.fatalf("DMG %s missing (%v): run `task dmg:installer`", dmg, err)
@@ -85,10 +87,23 @@ func TestInstallerE2E(t *testing.T) {
 	head := host(t, root, time.Minute, nil, "git", "rev-parse", "HEAD")
 	tv := host(t, root, time.Minute, nil, "tart", "--version")
 	r.logf("git HEAD: %s", strings.TrimSpace(head.out))
+	wt := host(t, root, time.Minute, nil, "git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+	r.logf("worktree: %s", worktreeState(wt.code, wt.out))
+	r.logf("DMG source: %s", dmgFrom)
 	r.logf("tart: %s", strings.TrimSpace(tv.out))
 	r.logf("image: %s", pinnedImage)
 	hostSum := sha256File(t, dmg)
 	r.logf("DMG: %s sha256=%s", dmg, hostSum)
+	if os.Getenv("E2E_DMG") == "" {
+		stamp, _ := os.ReadFile(defaultDMG + ".head")
+		msg, ok := dmgBuild(string(stamp), strings.TrimSpace(head.out), hostSum)
+		r.logf("DMG build: %s", msg)
+		if !ok {
+			r.fatalf("the default DMG is not shown to be built from a clean HEAD: %s", msg)
+		}
+	} else {
+		r.logf("DMG build: not checked (E2E_DMG override)")
+	}
 	r.logf("pin ldflags: %s", pin)
 
 	// --- host builds: GUI back-end test binary (with the pin) and the probe --
@@ -264,8 +279,8 @@ func TestInstallerE2E(t *testing.T) {
 	r.check("P3 /Applications/Claimward.app NOT created by the GUI path", a, ae)
 	x = gui("uninstall", dest)
 	r.check("P3 Controller.Uninstall returns nil", x.ok() && strings.Contains(x.out, "E2E_RESULT mode=uninstall err=<nil>"), x.String())
-	a, ae = gone(helper, plist, sock, sockdir)
-	r.check("P3 after GUI uninstall: helper, plist, socket and its directory gone", a, ae)
+	a, ae = gone(helper, plist, sock, sockdir, app)
+	r.check("P3 after GUI uninstall: helper, plist, socket, its directory and ~/Applications/Claimward.app gone", a, ae)
 
 	// --- P4 ---------------------------------------------------------------------
 	reset("before P4")
@@ -297,7 +312,9 @@ func TestInstallerE2E(t *testing.T) {
 	fl := g.sh(gw + "/probe flip " + q(th) + " 1000")
 	r.check("P5 setup: one byte of the bundled helper flipped in a writable copy", fl.ok(), fl.String())
 	same := g.sh("cmp " + q(th) + " " + q(gmnt+"/Claimward.app/Contents/MacOS/claimward-helper"))
-	r.check("P5 setup: tampered helper differs from the original", !same.ok(), same.String())
+	// cmp exits 1 when the files differ and 2 when it cannot read them; a failed
+	// `tart exec` or the timeout is neither: UNREAD, not "differs".
+	r.check("P5 setup: tampered helper differs from the original (cmp exit 1)", same.code == 1, same.String())
 	texe := tdir + "/Claimward Installer.app/Contents/MacOS/claimward-installer"
 	x = g.shIn(nil, 4*time.Minute, "sudo "+q(texe)+" --privileged-install")
 	r.check("P5 pin mismatch: output ends ERROR naming the mismatch", x.lastLine() != "OK" && strings.HasPrefix(x.lastLine(), "ERROR") && strings.Contains(x.out, "not the one this installer was built with"), x.String())

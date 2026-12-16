@@ -39,13 +39,21 @@ const (
 	configDir  = "/Library/Application Support/Claimward"
 	configName = "helper.json"
 	socketPath = hproto.DefaultSocketPath
-	socketDir  = "/var/db/claimward-helper"
 	// legacySocket is where a helper up to client v0.12.3 put its socket.
 	legacySocket = "/var/run/claimward-helper.sock"
 	launchctl    = "/bin/launchctl"
 	appExecName  = "claimward-app"
 	maxConfig    = 64 << 10
 )
+
+// socketDir is the client's managed socket directory: empty off macOS. A
+// constant, so that no `-ldflags -X` can repoint what root removes.
+const socketDir = hproto.ManagedSocketDir
+
+// managedSocketDir is what SocketDir reads. A func variable, which a linker flag
+// cannot rewrite (it only sets string variables), so that a test can take the
+// path of a platform without a managed directory.
+var managedSocketDir = func() string { return socketDir }
 
 // The bounds on the source tree; variables so that the tests can lower them.
 var (
@@ -98,8 +106,15 @@ func (p Paths) Config() string { return p.at(filepath.Join(configDir, configName
 func (p Paths) Socket() string { return p.at(socketPath) }
 
 // SocketDir is the directory the helper creates for its socket (root:wheel
-// 0755 on macOS). Off macOS the socket sits in /var/run, which is not ours.
-func (p Paths) SocketDir() string { return p.at(socketDir) }
+// 0755 on macOS). Off macOS the socket sits in /var/run, which is not ours, and
+// SocketDir is "".
+func (p Paths) SocketDir() string {
+	dir := managedSocketDir()
+	if dir == "" {
+		return ""
+	}
+	return p.at(dir)
+}
 
 // Env is what the installer needs from the system.
 type Env struct {
@@ -564,8 +579,22 @@ func (e *Env) remove(paths ...string) error {
 	return e.removeSocketDir()
 }
 
-// dirOwner is the uid that must own the socket directory (root; a test swaps it).
-var dirOwner = uint32(0)
+// rootUID must own the socket directory.
+const rootUID = 0
+
+// ownerOf is the uid that owns what fi describes; a test swaps it, since a test
+// cannot make a directory that root owns.
+var ownerOf = func(fi fs.FileInfo) (uint32, bool) {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
+	}
+	return st.Uid, true
+}
+
+// socketDirMode is what the helper refuses in the socket directory's mode: it
+// must not be writable by group or others (client pkg/helper/socketdir_unix.go).
+const socketDirMode = 0o022
 
 // removeSocketFile removes p only if it is a socket, with os.Remove (never
 // recursive); absent is fine, anything else is left alone and logged.
@@ -578,7 +607,7 @@ func (e *Env) removeSocketFile(p string) error {
 		return err
 	}
 	if fi.Mode()&fs.ModeSocket == 0 {
-		e.step("Leaving " + p + ": not a socket")
+		e.step("%s", "Leaving "+p+": not a socket")
 		return nil
 	}
 	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -593,6 +622,8 @@ func (e *Env) removeSocketFile(p string) error {
 // os.Remove, and the directory with os.Remove: never a recursive removal. A
 // directory that is not empty, or that fails a check, is left in place.
 func (e *Env) removeSocketDir() error {
+	// Off macOS SocketDir is "": Lstat("") is ENOENT, so nothing is touched
+	// (TestNoManagedSocketDir asserts it).
 	dir := e.Paths.SocketDir()
 	fi, err := lstat("uninstall.lstat", dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -602,18 +633,22 @@ func (e *Env) removeSocketDir() error {
 		return err
 	}
 	if !fi.IsDir() {
-		e.step("Leaving " + dir + ": not a plain directory")
+		e.step("%s", "Leaving "+dir+": not a plain directory")
 		return nil
 	}
-	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Uid != dirOwner {
-		e.step("Leaving " + dir + ": not owned by root")
+	if uid, ok := ownerOf(fi); !ok || uid != rootUID {
+		e.step("%s", "Leaving "+dir+": not owned by root")
+		return nil
+	}
+	if fi.Mode().Perm()&socketDirMode != 0 {
+		e.step("%s", "Leaving "+dir+": writable by group or others")
 		return nil
 	}
 	if err := e.removeSocketFile(filepath.Join(dir, "helper.sock")); err != nil {
 		return err
 	}
 	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		e.step("Leaving " + dir + ": " + err.Error())
+		e.step("%s", "Leaving "+dir+": "+err.Error())
 	}
 	return nil
 }
