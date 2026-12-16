@@ -62,21 +62,17 @@ func TestInstallerE2E(t *testing.T) {
 	root := repoRoot(t)
 	r := &report{t: t}
 	defer r.summary()
-
 	// --- inputs -----------------------------------------------------------
 	dmg := os.Getenv("E2E_DMG")
 	if dmg == "" {
 		dmg = filepath.Join(root, "dist", "Claimward-Installer.dmg")
 	}
 	if _, err := os.Stat(dmg); err != nil {
-		t.Fatalf("DMG %s missing (%v): run `task dmg:installer`", dmg, err)
+		r.fatalf("DMG %s missing (%v): run `task dmg:installer`", dmg, err)
 	}
-	logdir := os.Getenv("E2E_LOGDIR")
-	if logdir == "" {
-		logdir = filepath.Join(root, "..", "claimward-vpn-app-osx-e2e-logs")
-	}
+	logdir := resolveLogDir(root, os.Getenv("E2E_LOGDIR"))
 	if err := os.MkdirAll(logdir, 0o755); err != nil {
-		t.Fatal(err)
+		r.fatalf("create log dir %s: %v", logdir, err)
 	}
 	tighten := os.Getenv("E2E_TIGHTEN_VARRUN") == "1"
 	stamp := time.Now().Format("20060102-150405")
@@ -84,7 +80,7 @@ func TestInstallerE2E(t *testing.T) {
 	// pin: the same ldflags the installer binary of the DMG was built with.
 	pinB, err := os.ReadFile(filepath.Join(root, "dist", "Claimward Installer.app", "Contents", "Resources", "helper.pin"))
 	if err != nil {
-		t.Fatalf("read helper.pin (run `task dmg:installer`): %v", err)
+		r.fatalf("read helper.pin (run `task dmg:installer`): %v", err)
 	}
 	pin := strings.TrimSpace(string(pinB))
 
@@ -101,21 +97,21 @@ func TestInstallerE2E(t *testing.T) {
 	// --- host builds: GUI back-end test binary (with the pin) and the probe --
 	bdir := filepath.Join(logdir, "build-"+stamp)
 	if err := os.MkdirAll(bdir, 0o755); err != nil {
-		t.Fatal(err)
+		r.fatalf("create build dir: %v", err)
 	}
 	guiTest := filepath.Join(bdir, "gui.test")
 	probe := filepath.Join(bdir, "probe")
 	if x := host(t, root, 10*time.Minute, []string{"CGO_ENABLED=1"}, "go", "test", "-c", "-tags", "e2e", "-ldflags="+pin, "-o", guiTest, "./cmd/claimward-installer"); !x.ok() {
-		t.Fatalf("build gui.test: %s", x)
+		r.fatalf("build gui.test: %s", x)
 	}
 	if x := host(t, root, 10*time.Minute, []string{"GOOS=darwin", "GOARCH=arm64", "CGO_ENABLED=0"}, "go", "build", "-o", probe, "./e2e/probe"); !x.ok() {
-		t.Fatalf("build probe: %s", x)
+		r.fatalf("build probe: %s", x)
 	}
 
 	// --- the VM -------------------------------------------------------------
 	name := fmt.Sprintf("claimward-e2e-%d", time.Now().Unix())
 	if x := host(t, root, 30*time.Minute, nil, "tart", "clone", pinnedImage, name); !x.ok() {
-		t.Fatalf("tart clone: %s", x)
+		r.fatalf("tart clone: %s", x)
 	}
 	var runCmd *exec.Cmd
 	t.Cleanup(func() {
@@ -134,13 +130,13 @@ func TestInstallerE2E(t *testing.T) {
 	})
 	console, err := os.Create(filepath.Join(logdir, name+"-console.log"))
 	if err != nil {
-		t.Fatal(err)
+		r.fatalf("create console log: %v", err)
 	}
 	defer console.Close()
 	runCmd = exec.Command("tart", "run", name, "--no-graphics")
 	runCmd.Stdout, runCmd.Stderr = console, console
 	if err := runCmd.Start(); err != nil {
-		t.Fatalf("tart run: %v", err)
+		r.fatalf("tart run: %v", err)
 	}
 	g := &vm{t: t, r: r, name: name}
 	ready := false
@@ -151,7 +147,7 @@ func TestInstallerE2E(t *testing.T) {
 		}
 	}
 	if !ready {
-		t.Fatalf("guest %s not ready within 5 minutes", name)
+		r.fatalf("guest %s not ready within 5 minutes", name)
 	}
 	sw := g.sh("sw_vers; uname -m; csrutil status; spctl --status; id -un")
 	r.logf("guest:\n%s", sw.out)
@@ -159,14 +155,14 @@ func TestInstallerE2E(t *testing.T) {
 	// --- stage files -----------------------------------------------------------
 	g.sh("rm -rf " + gw + " && mkdir -p " + gmnt)
 	if x := g.put(dmg, gw+"/in.dmg", "644"); !x.ok() {
-		t.Fatalf("copy dmg: %s", x)
+		r.fatalf("copy dmg: %s", x)
 	}
 	guestSum := g.sh("shasum -a 256 " + gw + "/in.dmg")
 	r.check("setup: guest DMG sha256 equals host", strings.HasPrefix(guestSum.out, hostSum), guestSum.out+" host="+hostSum)
 	g.put(guiTest, gw+"/gui.test", "755")
 	g.put(probe, gw+"/probe", "755")
 	if x := g.sh("hdiutil attach -readonly -nobrowse -noverify -mountpoint " + gmnt + " " + gw + "/in.dmg"); !x.ok() {
-		t.Fatalf("hdiutil attach: %s", x)
+		r.fatalf("hdiutil attach: %s", x)
 	}
 	mnt := g.sh("/sbin/mount | grep ' " + gmnt + " '")
 	r.check("setup: DMG mounted read-only", strings.Contains(mnt.out, "read-only"), mnt.out)
@@ -353,4 +349,5 @@ func TestInstallerE2E(t *testing.T) {
 		g.sh("kill " + pid)
 	}
 	g.sh("hdiutil detach " + vol + " -force")
+	r.finish()
 }

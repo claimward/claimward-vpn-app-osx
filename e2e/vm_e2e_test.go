@@ -21,11 +21,20 @@ import (
 // FAIL or a SKIP with its reason, never a silent pass; the summary at the end
 // lists them all.
 type report struct {
-	t       *testing.T
-	results []string
-	fails   int
-	skips   int
+	t *testing.T
+	ledger
 }
+
+// fatalf records why the run is aborted, then stops the test.
+func (r *report) fatalf(format string, a ...any) {
+	r.t.Helper()
+	r.aborted = fmt.Sprintf(format, a...)
+	r.t.Fatalf(format, a...)
+}
+
+// finish marks that the test ran to its end; without it the summary says
+// ABORTED.
+func (r *report) finish() { r.done = true }
 
 func (r *report) logf(format string, a ...any) {
 	r.t.Helper()
@@ -52,18 +61,9 @@ func (r *report) skip(name, reason string) {
 }
 
 func (r *report) summary() {
-	r.t.Logf("==== SUMMARY: %d check(s) failed, %d skipped ====", r.fails, r.skips)
-	for _, l := range r.results {
+	for _, l := range r.render() {
 		r.t.Log(l)
 	}
-}
-
-func clip(s string, n int) string {
-	s = strings.TrimSpace(s)
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + " ...[clipped]"
 }
 
 // res is what a command in the guest (or on the host) answered.

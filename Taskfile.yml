@@ -186,6 +186,7 @@ tasks:
           set -e
           LOGDIR="${E2E_LOGDIR:-../claimward-vpn-app-osx-e2e-logs}"
           mkdir -p "$LOGDIR"
+          LOGDIR="$(cd "$LOGDIR" && pwd)"
           LOG="$LOGDIR/$(date +%Y%m%d-%H%M%S).log"
           echo "log: $LOG"
           rc=0
