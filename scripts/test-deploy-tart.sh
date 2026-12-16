@@ -69,7 +69,7 @@ echo "[app]        $([ -d /Applications/Claimward.app ] && echo INSTALLED || ech
 printf "[codesign]   "; codesign -dv /Applications/Claimward.app 2>&1 | grep -E "Identifier=|Signature=" | tr '\n' ' '; echo
 printf "[gatekeeper] "; spctl -a -t exec -vv /Applications/Claimward.app 2>&1 | head -1
 printf "[daemon]     "; launchctl print system/com.claimward.helper 2>/dev/null | grep -m1 "state = " | sed 's/^[[:space:]]*//' || echo "not loaded"
-echo "[socket]     $([ -S /var/run/claimward-helper.sock ] && echo PRESENT || echo ABSENT) (/var/run/claimward-helper.sock)"
+echo "[socket]     $([ -S /var/db/claimward-helper/helper.sock ] && echo PRESENT || echo ABSENT) (/var/db/claimward-helper/helper.sock)"
 echo "============================="
 REMOTE_EOF
 

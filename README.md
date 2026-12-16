@@ -157,6 +157,116 @@ sudo ./scripts/install-helper.sh https://vpn.example.org   # root LaunchDaemon +
 ./bin/claimward-app                # tray app; click Connect
 ```
 
+## Graphical installer (DMG, internal use)
+
+`task dmg:installer` builds `dist/Claimward-Installer.dmg`, holding
+`Claimward.app` and `Claimward Installer.app`. Set `SERVERS=helper.json` to bake
+the server list into the installer (it is validated before use; an existing
+helper configuration is preserved on upgrade). The task builds the installer
+**pinned**: it hashes the signed helper of `dist/Claimward.app` and links the
+SHA-256 into the installer (`go build -ldflags -X`, see `cmd/pinldflags`), with
+that of the `helper.json` it writes. A plain `task build:installer` has no
+digest and installs nothing.
+
+The build is **ad-hoc signed only** (no Developer ID, no notarisation), so
+Gatekeeper blocks the first launch. The one documented path for a quarantined
+DMG is: open the DMG, right-click `Claimward Installer` and choose **Open**
+(or try to open it once and use System Settings > Privacy & Security > **Open
+Anyway**). Do not disable Gatekeeper.
+
+The window follows the system Installer: a picture and the list of steps on
+the left (the current one marked), the step on the right, **Go Back** and
+**Continue** at the bottom right. The steps are Introduction, Destination,
+Install and Summary.
+
+**Destination** chooses where `Claimward.app` goes: `/Applications` (default,
+all users), `~/Applications`, or any other folder whose full path you type. The
+volume and its free space are shown. **Install** then asks for administrator
+rights (system dialog, Touch ID or password), writes the `com.claimward.helper`
+LaunchDaemon and starts it. Success is reported only once the helper answers on
+`/var/db/claimward-helper/helper.sock`. Re-running upgrades in place; **Uninstall
+from this destination** removes the helper, the daemon and the app.
+
+Whatever the destination, the root helper is always copied to
+`/Library/PrivilegedHelperTools/claimward-helper` (root:wheel 0755) and the
+LaunchDaemon points there: it never runs from a folder a user can write.
+
+Check by hand:
+
+```sh
+launchctl print system/com.claimward.helper
+ls -ld /var/db/claimward-helper                         # root wheel, drwxr-xr-x
+ls -l /var/db/claimward-helper/helper.sock              # root admin, srw-rw----
+ls -l /Library/PrivilegedHelperTools/claimward-helper   # root wheel
+ls -ld /Applications/Claimward.app                       # root wheel, if chosen
+```
+
+Security model: the installer re-executes itself as root in a hidden mode that
+takes a single fixed argument (`--privileged-install`,
+`--privileged-install-helper`, `--privileged-uninstall` or
+`--privileged-uninstall-helper`); **no path ever
+crosses the privilege boundary**. For `/Applications`, root copies the app
+(root:wheel, so a user cannot swap it). For any other folder the unprivileged
+process validates the destination (absolute, clean, no NUL, not `/`, no
+symbolic link in the path, an existing folder) and copies the app as the user;
+root then installs only the helper, config and plist, taking the helper from the
+`Claimward.app` beside the installer, so root never writes into, or follows a
+link inside, a folder the user controls. The source is refused if it holds
+symlinks, non-regular files, or exceeds file and size caps.
+
+**Trust anchor: a pinned digest.** What root installs is decided by the SHA-256
+linked into the installer, not by where the files are or who can write there.
+The pin covers the helper executable and `Resources/helper.json`. As root, the
+installer copies both into a private folder only root can enter
+(`/Library/Application Support/Claimward/.staging`, root:wheel 0700), reading
+every file through an open descriptor (no link followed, regular files only,
+sizes and counts bounded while copying), then hashes **that copy**, compares it
+with the pin in constant time and installs from that copy only. A mismatch (the
+helper, or `helper.json`, or a `helper.json` that is missing or that the build
+did not ship) is refused with a clear error and nothing is left behind. A swap
+of the source after it was copied has no effect: the bytes that were hashed are
+the bytes that are installed. The private copy of the app is then renamed into
+`/Applications`; if that rename must cross volumes, the new app is copied
+beside the old one first and the old one is removed only after that copy
+succeeded. If the upgrade fails after the old helper was stopped, the old helper
+is started again. The app itself is not pinned and never runs as root: only the
+helper does.
+
+`task e2e:installer` runs the built DMG end to end in a throwaway Tart macOS VM
+(pinned image digest, `tart exec`, never on the host): privileged install,
+idempotence, the GUI back-end path, both uninstalls, a pin mismatch and App
+Translocation. It is behind the `e2e` build tag and writes its log outside the
+repository (`../claimward-vpn-app-osx-e2e-logs`, or `E2E_LOGDIR`). It does not
+test the authorization dialog itself (the right is set to allow in the guest).
+The guest also has SIP disabled, so the Translocation check does not prove that
+a stock Mac needs no Gatekeeper allow step. An absence check counts only a clean
+"not there" answer (`test` exit 1, launchctl "Could not find service"); a failed
+`tart exec`, a timeout or any other status is reported UNREAD and fails.
+
+**Residual risk.** Without a code signature there is nothing to check the
+installer itself against: an installer executable (or DMG) swapped **before** it
+is launched carries its own pin and is not detectable. This is accepted for
+internal use; distribute the DMG over a channel you trust. A Developer ID
+signature would close it.
+
+**App Translocation.** macOS may run a quarantined installer from a randomized
+read-only copy of itself (`/AppTranslocation/`), where `Claimward.app` is not
+beside it. This works: the installer asks the system which path that volume was
+mounted from (`statfs`, `f_mntfromname`) and looks for `Claimward.app` beside
+the original bundle. That lookup has **not been verified on a real translocated
+launch** (only on a VM-less test with a stand-in); if it does not answer, the
+installer says so and asks you to right-click > Open the installer from the
+mounted DMG. Copying `Claimward.app` to the chosen folder also works from a
+translocated source.
+
+**Uninstall** removes the helper, the daemon, the socket and its directory
+`/var/db/claimward-helper` (with a plain `rmdir`: a directory that is not empty,
+or is a symbolic link, is left in place, never removed recursively). For the
+`/Applications` destination it also removes `/Applications/Claimward.app`; for
+an app installed in a folder of your own it removes only that folder's
+`Claimward.app` and never touches `/Applications`, which may hold another
+installation. `~/Applications` is offered only if it already exists.
+
 ## Tenants
 
 A person may belong to several tenants (claimward-vpn-server matches them on
@@ -178,8 +288,14 @@ menu bar that the server refuses for want of a choice opens the window.
   `/var/db/claimward/approved-servers.json` with a digest of the server's
   identity: a server that changes its identity must be approved again. It takes
   no tunnel configuration from a request.
-- **Its socket, `/var/run/claimward-helper.sock`, is `0660`, `root:admin`.**
-  Before v0.1.0 it was `0666`, so any local process could drive it.
+- **Its socket, `/var/db/claimward-helper/helper.sock`, is `0660`, `root:admin`**
+  (claimward-vpn-client v0.17.0: `pkg/helper` `Listen` chowns it to root and the
+  `admin` group, then `chmod 0660`). Before v0.1.0 it was `0666`, so any local
+  process could drive it. It sits in a directory the helper creates itself,
+  `root:wheel 0755`: it refuses one that is a symbolic link, not owned by root or
+  writable by group or others. The socket used to be in `/var/run`, which on a
+  stock Mac is `root:daemon 0775`, where a member of group `daemon` could swap
+  the directory and steal the app's bearer token.
 - There is no local HTTP server and no handoff token any more (before v0.7.0 the
   UI was a webview talking to a loopback API guarded by a per-launch token): the
   window and the logic share one process. The settings form cannot change the
