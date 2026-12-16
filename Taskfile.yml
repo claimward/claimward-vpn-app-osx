@@ -175,11 +175,11 @@ tasks:
             echo "  installer: $WANT" >&2
             exit 1
           fi
-          # Bind the DMG to the commit it was built from: "<HEAD> clean" or
-          # "<HEAD> dirty", read by the e2e test (a clean worktree alone says
-          # nothing about a gitignored dist/ built earlier).
-          if [ -z "$(git status --porcelain --untracked-files=all --ignore-submodules=none)" ]; then S=clean; else S=dirty; fi
-          echo "$(git rev-parse HEAD) $S" > dist/Claimward-Installer.dmg.head
+          # Bind the DMG to the commit it was built from and to its own bytes:
+          # "<HEAD> clean|dirty <sha256>", read by the e2e test (a clean
+          # worktree alone says nothing about a gitignored dist/ built earlier).
+          # A failing git is an error, never "clean".
+          go run ./cmd/dmgstamp -dmg dist/Claimward-Installer.dmg -out dist/Claimward-Installer.dmg.head
           echo "built dist/Claimward-Installer.dmg ($(du -h dist/Claimward-Installer.dmg | cut -f1))"
         silent: true
 

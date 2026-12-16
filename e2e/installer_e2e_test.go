@@ -90,9 +90,13 @@ func TestInstallerE2E(t *testing.T) {
 	wt := host(t, root, time.Minute, nil, "git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
 	r.logf("worktree: %s", worktreeState(wt.code, wt.out))
 	r.logf("DMG source: %s", dmgFrom)
+	r.logf("tart: %s", strings.TrimSpace(tv.out))
+	r.logf("image: %s", pinnedImage)
+	hostSum := sha256File(t, dmg)
+	r.logf("DMG: %s sha256=%s", dmg, hostSum)
 	if os.Getenv("E2E_DMG") == "" {
 		stamp, _ := os.ReadFile(defaultDMG + ".head")
-		msg, ok := dmgBuild(string(stamp), strings.TrimSpace(head.out))
+		msg, ok := dmgBuild(string(stamp), strings.TrimSpace(head.out), hostSum)
 		r.logf("DMG build: %s", msg)
 		if !ok {
 			r.fatalf("the default DMG is not shown to be built from a clean HEAD: %s", msg)
@@ -100,10 +104,6 @@ func TestInstallerE2E(t *testing.T) {
 	} else {
 		r.logf("DMG build: not checked (E2E_DMG override)")
 	}
-	r.logf("tart: %s", strings.TrimSpace(tv.out))
-	r.logf("image: %s", pinnedImage)
-	hostSum := sha256File(t, dmg)
-	r.logf("DMG: %s sha256=%s", dmg, hostSum)
 	r.logf("pin ldflags: %s", pin)
 
 	// --- host builds: GUI back-end test binary (with the pin) and the probe --

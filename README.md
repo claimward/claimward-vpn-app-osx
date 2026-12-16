@@ -246,10 +246,12 @@ a stock Mac needs no Gatekeeper allow step. An absence check counts only a clean
 failure that exits 1 would read as "absent", any other code is UNREAD, which is
 why the install steps assert presence first). The log records the git HEAD,
 whether the worktree (untracked files included) was clean, whether `E2E_DMG`
-overrode the default DMG, and whether the default DMG was built from that HEAD
-on a clean worktree (`task dmg:installer` writes
-`dist/Claimward-Installer.dmg.head`; a missing, foreign or dirty stamp stops the
-run).
+overrode the default DMG, and whether the default DMG matches the stamp that
+`task dmg:installer` wrote (`dist/Claimward-Installer.dmg.head`: the HEAD, whether
+git reported a clean worktree when the stamp was written, and the SHA-256 of the
+DMG). A missing, old, foreign, dirty or digest-mismatched stamp stops the run, as
+does a failing `git status` at build. "Clean" is sampled once, at the end of the
+build, and ignored files (such as `go.work`) are not covered.
 
 **Residual risk.** Without a code signature there is nothing to check the
 installer itself against: an installer executable (or DMG) swapped **before** it
