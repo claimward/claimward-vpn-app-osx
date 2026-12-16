@@ -59,12 +59,18 @@ func TestFlipRefusals(t *testing.T) {
 	}
 }
 
-func TestAvailableWithoutHelper(t *testing.T) {
-	var out bytes.Buffer
-	if code := run([]string{"available"}, &out); code != 1 {
-		t.Fatalf("code %d, want 1: no helper may answer on a test host", code)
-	}
-	if out.String() != "helper does not answer\n" {
-		t.Fatalf("got %q", out.String())
+func TestAvailable(t *testing.T) {
+	old := available
+	defer func() { available = old }()
+	for _, tc := range []struct {
+		answers bool
+		code    int
+		text    string
+	}{{true, 0, "helper answers\n"}, {false, 1, "helper does not answer\n"}} {
+		available = func() bool { return tc.answers }
+		var out bytes.Buffer
+		if code := run([]string{"available"}, &out); code != tc.code || out.String() != tc.text {
+			t.Errorf("answers=%v: code %d out %q", tc.answers, code, out.String())
+		}
 	}
 }

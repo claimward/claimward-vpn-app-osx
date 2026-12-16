@@ -18,12 +18,15 @@ import (
 	"github.com/claimward/claimward-vpn-client/pkg/helperclient"
 )
 
+// available is a seam: the real answer needs a running helper.
+var available = func() bool { return helperclient.New("").Available() }
+
 func main() { os.Exit(run(os.Args[1:], os.Stdout)) }
 
 func run(args []string, out io.Writer) int {
 	switch {
 	case len(args) == 1 && args[0] == "available":
-		if helperclient.New("").Available() {
+		if available() {
 			fmt.Fprintln(out, "helper answers")
 			return 0
 		}
