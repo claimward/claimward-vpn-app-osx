@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -48,6 +49,9 @@ func TestFlipRefusals(t *testing.T) {
 		if code := run(tc.args, &out); code != tc.code {
 			t.Errorf("%s: code %d want %d (%s)", tc.name, code, tc.code, out.String())
 		}
+		if tc.name == "missing file" && !strings.Contains(out.String(), "no such file") {
+			t.Errorf("missing file: %q", out.String())
+		}
 	}
 	got, _ := os.ReadFile(p)
 	if !bytes.Equal(got, []byte{1, 2, 3}) {
@@ -58,7 +62,7 @@ func TestFlipRefusals(t *testing.T) {
 func TestAvailableWithoutHelper(t *testing.T) {
 	var out bytes.Buffer
 	if code := run([]string{"available"}, &out); code != 1 {
-		t.Skipf("a helper answers on this host (code %d)", code)
+		t.Fatalf("code %d, want 1: no helper may answer on a test host", code)
 	}
 	if out.String() != "helper does not answer\n" {
 		t.Fatalf("got %q", out.String())

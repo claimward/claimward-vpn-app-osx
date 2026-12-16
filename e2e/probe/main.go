@@ -9,6 +9,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -51,14 +52,11 @@ func flip(path string, off int64) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
 	var b [1]byte
 	if _, err := f.ReadAt(b[:], off); err != nil {
-		return err
+		return errors.Join(err, f.Close())
 	}
 	b[0] ^= 0xFF
-	if _, err := f.WriteAt(b[:], off); err != nil {
-		return err
-	}
-	return f.Close()
+	_, err = f.WriteAt(b[:], off)
+	return errors.Join(err, f.Close())
 }
