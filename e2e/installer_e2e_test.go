@@ -9,8 +9,6 @@
 //
 //	E2E_DMG             DMG to test (default ../dist/Claimward-Installer.dmg)
 //	E2E_LOGDIR          where binaries and the VM console log go
-//	E2E_TIGHTEN_VARRUN  "1": chmod 755 /var/run in the guest first. A
-//	                    DIAGNOSTIC, not stock macOS: see the P1 finding.
 package e2e
 
 import (
@@ -35,7 +33,8 @@ const (
 	guestExe = gmnt + "/Claimward Installer.app/Contents/MacOS/claimward-installer"
 	helper   = "/Library/PrivilegedHelperTools/claimward-helper"
 	plist    = "/Library/LaunchDaemons/com.claimward.helper.plist"
-	sock     = "/var/run/claimward-helper.sock"
+	sockdir  = "/var/db/claimward-helper" // the client's hproto.ManagedSocketDir on macOS
+	sock     = sockdir + "/helper.sock"
 	svc      = "system/com.claimward.helper"
 )
 
@@ -74,7 +73,6 @@ func TestInstallerE2E(t *testing.T) {
 	if err := os.MkdirAll(logdir, 0o755); err != nil {
 		r.fatalf("create log dir %s: %v", logdir, err)
 	}
-	tighten := os.Getenv("E2E_TIGHTEN_VARRUN") == "1"
 	stamp := time.Now().Format("20060102-150405")
 
 	// pin: the same ldflags the installer binary of the DMG was built with.
@@ -92,7 +90,6 @@ func TestInstallerE2E(t *testing.T) {
 	hostSum := sha256File(t, dmg)
 	r.logf("DMG: %s sha256=%s", dmg, hostSum)
 	r.logf("pin ldflags: %s", pin)
-	r.logf("E2E_TIGHTEN_VARRUN=%v (stock macOS /var/run is 0775 root:daemon)", tighten)
 
 	// --- host builds: GUI back-end test binary (with the pin) and the probe --
 	bdir := filepath.Join(logdir, "build-"+stamp)
@@ -195,18 +192,12 @@ func TestInstallerE2E(t *testing.T) {
 		return all, b.String()
 	}
 	reset := func(why string) {
-		g.sh("sudo " + exe + " --privileged-uninstall; sudo launchctl bootout " + svc + "; sudo rm -f " + helper + " " + plist + " " + sock + "; sudo rm -rf /Applications/Claimward.app " + q("/Library/Application Support/Claimward") + " $HOME/Applications; true")
-		g.sh("test -d /var/run && ls -ld /var/run")
+		g.sh("sudo " + exe + " --privileged-uninstall; sudo launchctl bootout " + svc + "; sudo rm -f " + helper + " " + plist + " " + sock + "; sudo rmdir " + sockdir + "; sudo rm -rf /Applications/Claimward.app " + q("/Library/Application Support/Claimward") + " $HOME/Applications; true")
 		r.logf("reset guest state (%s)", why)
 	}
 	settle := func() { time.Sleep(14 * time.Second) } // launchd throttles a crash-looping job by 10 s
-	if tighten {
-		x := g.sh("sudo chmod 755 /var/run; ls -ld /var/run")
-		r.logf("DIAGNOSTIC: /var/run tightened to 0755 (not stock): %s", x.out)
-	} else {
-		r.logf("stock /var/run: %s", strings.TrimSpace(g.sh("ls -ld /var/run").out))
-	}
-	pre, pe := gone(helper, plist, sock, "/Applications/Claimward.app")
+	r.logf("guest socket directory before the run: %s", strings.TrimSpace(g.sh("ls -ld "+sockdir).out))
+	pre, pe := gone(helper, plist, sock, sockdir, "/Applications/Claimward.app")
 	r.check("setup: guest starts with nothing installed", pre, pe)
 
 	// --- P1 ---------------------------------------------------------------------
@@ -254,24 +245,24 @@ func TestInstallerE2E(t *testing.T) {
 	r.check("P3 /Applications/Claimward.app NOT created by the GUI path", a, ae)
 	x = gui("uninstall", dest)
 	r.check("P3 Controller.Uninstall returns nil", x.ok() && strings.Contains(x.out, "E2E_RESULT mode=uninstall err=<nil>"), x.String())
-	a, ae = gone(helper, plist, sock)
-	r.check("P3 after GUI uninstall: helper, plist, socket gone", a, ae)
+	a, ae = gone(helper, plist, sock, sockdir)
+	r.check("P3 after GUI uninstall: helper, plist, socket and its directory gone", a, ae)
 
 	// --- P4 ---------------------------------------------------------------------
 	reset("before P4")
 	installerRun("--privileged-install")
 	x = installerRun("--privileged-uninstall-helper")
 	r.check("P4 uninstall-helper: exit 0 and output ends OK", x.ok() && x.lastLine() == "OK", x.String())
-	a, ae = gone(helper, plist, sock)
-	r.check("P4 helper, plist, socket gone after helper-only uninstall", a, ae)
+	a, ae = gone(helper, plist, sock, sockdir)
+	r.check("P4 helper, plist, socket and its directory gone after helper-only uninstall", a, ae)
 	lp := g.sh("sudo launchctl print " + svc)
 	r.check("P4 launchctl print fails (service not loaded)", !lp.ok(), lp.String())
 	ap := g.sh("test -d /Applications/Claimward.app")
 	r.check("P4 helper-only uninstall leaves /Applications/Claimward.app", ap.ok(), ap.String())
 	x = installerRun("--privileged-uninstall")
 	r.check("P4 full uninstall: exit 0 and output ends OK", x.ok() && x.lastLine() == "OK", x.String())
-	a, ae = gone(helper, plist, sock, "/Applications/Claimward.app")
-	r.check("P4 everything gone after full uninstall", a, ae)
+	a, ae = gone(helper, plist, sock, sockdir, "/Applications/Claimward.app")
+	r.check("P4 everything gone after full uninstall (socket directory included)", a, ae)
 	lp = g.sh("sudo launchctl print " + svc)
 	r.check("P4 launchctl print fails after full uninstall", !lp.ok(), lp.String())
 
@@ -287,8 +278,8 @@ func TestInstallerE2E(t *testing.T) {
 	texe := tdir + "/Claimward Installer.app/Contents/MacOS/claimward-installer"
 	x = g.shIn(nil, 4*time.Minute, "sudo "+q(texe)+" --privileged-install")
 	r.check("P5 pin mismatch: output ends ERROR naming the mismatch", x.lastLine() != "OK" && strings.HasPrefix(x.lastLine(), "ERROR") && strings.Contains(x.out, "not the one this installer was built with"), x.String())
-	a, ae = gone(helper, plist, sock, "/Applications/Claimward.app")
-	r.check("P5 nothing installed (no helper, plist, socket, app)", a, ae)
+	a, ae = gone(helper, plist, sock, sockdir, "/Applications/Claimward.app")
+	r.check("P5 nothing installed (no helper, plist, socket, socket directory, app)", a, ae)
 	lp = g.sh("sudo launchctl print " + svc)
 	r.check("P5 no launchd service", !lp.ok(), lp.String())
 	pdest := gw + "/p5dest"

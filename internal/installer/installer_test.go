@@ -343,7 +343,7 @@ func TestUninstall(t *testing.T) {
 	if err := e.Uninstall(); err != nil {
 		t.Fatal(err)
 	}
-	for _, p := range []string{e.Paths.App(), e.Paths.Helper(), e.Paths.Plist(), e.Paths.Socket()} {
+	for _, p := range []string{e.Paths.App(), e.Paths.Helper(), e.Paths.Plist(), e.Paths.Socket(), e.Paths.SocketDir()} {
 		if _, err := os.Lstat(p); err == nil {
 			t.Errorf("%s remains", p)
 		}
@@ -358,6 +358,105 @@ func TestUninstall(t *testing.T) {
 	if err := e.Uninstall(); err != nil {
 		t.Errorf("second uninstall: %v", err)
 	}
+}
+
+// The socket directory goes with the socket, but only when it is a plain,
+// empty directory: anything else is not something this installer vouches for.
+func TestUninstallSocketDir(t *testing.T) {
+	setup := func(t *testing.T) *Env {
+		rec := &recorder{}
+		e, _ := rec.env(t)
+		if err := os.MkdirAll(e.Paths.SocketDir(), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(e.Paths.Socket(), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	for name, run := range map[string]func(*Env) error{
+		"uninstall":        (*Env).Uninstall,
+		"uninstall helper": (*Env).UninstallHelper,
+	} {
+		t.Run(name+" removes socket and directory", func(t *testing.T) {
+			e := setup(t)
+			if err := run(e); err != nil {
+				t.Fatal(err)
+			}
+			for _, p := range []string{e.Paths.Socket(), e.Paths.SocketDir()} {
+				if _, err := os.Lstat(p); err == nil {
+					t.Errorf("%s remains", p)
+				}
+			}
+		})
+	}
+	t.Run("a directory with something else in it stays", func(t *testing.T) {
+		e := setup(t)
+		other := filepath.Join(e.Paths.SocketDir(), "other")
+		if err := os.WriteFile(other, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Uninstall(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(other); err != nil {
+			t.Errorf("a file that is not ours was removed: %v", err)
+		}
+		if _, err := os.Lstat(e.Paths.Socket()); err == nil {
+			t.Error("the socket remains")
+		}
+	})
+	t.Run("a symbolic link is left alone", func(t *testing.T) {
+		rec := &recorder{}
+		e, _ := rec.env(t)
+		target := t.TempDir()
+		if err := os.MkdirAll(filepath.Dir(e.Paths.SocketDir()), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, e.Paths.SocketDir()); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Uninstall(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(e.Paths.SocketDir()); err != nil {
+			t.Errorf("the link was removed: %v", err)
+		}
+		if _, err := os.Lstat(target); err != nil {
+			t.Errorf("its target was removed: %v", err)
+		}
+	})
+	t.Run("a file in its place is left alone", func(t *testing.T) {
+		rec := &recorder{}
+		e, _ := rec.env(t)
+		if err := os.MkdirAll(filepath.Dir(e.Paths.SocketDir()), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(e.Paths.SocketDir(), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Removing the socket beneath it fails (not a directory): refused, not
+		// worked around, and the file is still there.
+		if err := e.Uninstall(); err == nil {
+			t.Error("a file in the socket directory's place did not stop the uninstall")
+		}
+		if _, err := os.Lstat(e.Paths.SocketDir()); err != nil {
+			t.Errorf("the file was removed: %v", err)
+		}
+	})
+	t.Run("an unreadable lstat is an error", func(t *testing.T) {
+		e := setup(t)
+		fault = func(op, path string) error {
+			if op == "uninstall.lstat" {
+				return errors.New("injected")
+			}
+			return nil
+		}
+		defer func() { fault = nil }()
+		if err := e.Uninstall(); err == nil {
+			t.Error("a failing lstat was ignored")
+		}
+	})
 }
 
 func TestRunPrivileged(t *testing.T) {

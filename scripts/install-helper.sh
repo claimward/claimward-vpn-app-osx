@@ -62,5 +62,5 @@ launchctl bootout system "$PLIST_DST" 2>/dev/null || true
 launchctl bootstrap system "$PLIST_DST"
 launchctl enable "system/${LABEL}"
 
-echo "Done. Helper socket: /var/run/claimward-helper.sock (root:admin, 0660)"
+echo "Done. Helper socket: /var/db/claimward-helper/helper.sock (root:admin, 0660)"
 echo "Logs: /var/log/claimward-helper.log"

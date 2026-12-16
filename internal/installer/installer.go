@@ -24,6 +24,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/claimward/claimward-vpn-client/pkg/hproto"
 	"github.com/claimward/claimward-vpn-client/pkg/secureurl"
 )
 
@@ -37,7 +38,8 @@ const (
 	daemonDir   = "/Library/LaunchDaemons"
 	configDir   = "/Library/Application Support/Claimward"
 	configName  = "helper.json"
-	socketPath  = "/var/run/claimward-helper.sock"
+	socketPath  = hproto.DefaultSocketPath
+	socketDir   = "/var/db/claimward-helper"
 	launchctl   = "/bin/launchctl"
 	appExecName = "claimward-app"
 	maxConfig   = 64 << 10
@@ -92,6 +94,10 @@ func (p Paths) Config() string { return p.at(filepath.Join(configDir, configName
 
 // Socket is the helper's socket.
 func (p Paths) Socket() string { return p.at(socketPath) }
+
+// SocketDir is the directory the helper creates for its socket (root:wheel
+// 0755 on macOS). Off macOS the socket sits in /var/run, which is not ours.
+func (p Paths) SocketDir() string { return p.at(socketDir) }
 
 // Env is what the installer needs from the system.
 type Env struct {
@@ -549,6 +555,28 @@ func (e *Env) remove(paths ...string) error {
 		if err := removeAll("uninstall.remove", p); err != nil {
 			return err
 		}
+	}
+	return e.removeSocketDir()
+}
+
+// removeSocketDir removes the helper's socket directory, once the socket is
+// gone. It is os.Remove, never a recursive removal: a directory that is not
+// empty, or not a plain directory (a symbolic link is left alone), is not one
+// this installer can vouch for, and is left in place.
+func (e *Env) removeSocketDir() error {
+	dir := e.Paths.SocketDir()
+	fi, err := lstat("uninstall.lstat", dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !fi.IsDir() {
+		return nil
+	}
+	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		e.step("Leaving " + dir + ": " + err.Error())
 	}
 	return nil
 }

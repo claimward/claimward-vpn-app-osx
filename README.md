@@ -184,7 +184,7 @@ all users), `~/Applications`, or any other folder whose full path you type. The
 volume and its free space are shown. **Install** then asks for administrator
 rights (system dialog, Touch ID or password), writes the `com.claimward.helper`
 LaunchDaemon and starts it. Success is reported only once the helper answers on
-`/var/run/claimward-helper.sock`. Re-running upgrades in place; **Uninstall
+`/var/db/claimward-helper/helper.sock`. Re-running upgrades in place; **Uninstall
 from this destination** removes the helper, the daemon and the app.
 
 Whatever the destination, the root helper is always copied to
@@ -195,7 +195,8 @@ Check by hand:
 
 ```sh
 launchctl print system/com.claimward.helper
-ls -l /var/run/claimward-helper.sock
+ls -ld /var/db/claimward-helper                         # root wheel, drwxr-xr-x
+ls -l /var/db/claimward-helper/helper.sock              # root admin, srw-rw----
 ls -l /Library/PrivilegedHelperTools/claimward-helper   # root wheel
 ls -ld /Applications/Claimward.app                       # root wheel, if chosen
 ```
@@ -254,7 +255,9 @@ installer says so and asks you to right-click > Open the installer from the
 mounted DMG. Copying `Claimward.app` to the chosen folder also works from a
 translocated source.
 
-**Uninstall** removes the helper, the daemon and the socket. For the
+**Uninstall** removes the helper, the daemon, the socket and its directory
+`/var/db/claimward-helper` (with a plain `rmdir`: a directory that is not empty,
+or is a symbolic link, is left in place, never removed recursively). For the
 `/Applications` destination it also removes `/Applications/Claimward.app`; for
 an app installed in a folder of your own it removes only that folder's
 `Claimward.app` and never touches `/Applications`, which may hold another
@@ -281,8 +284,14 @@ menu bar that the server refuses for want of a choice opens the window.
   `/var/db/claimward/approved-servers.json` with a digest of the server's
   identity: a server that changes its identity must be approved again. It takes
   no tunnel configuration from a request.
-- **Its socket, `/var/run/claimward-helper.sock`, is `0660`, `root:admin`.**
-  Before v0.1.0 it was `0666`, so any local process could drive it.
+- **Its socket, `/var/db/claimward-helper/helper.sock`, is `0660`, `root:admin`**
+  (claimward-vpn-client v0.17.0: `pkg/helper` `Listen` chowns it to root and the
+  `admin` group, then `chmod 0660`). Before v0.1.0 it was `0666`, so any local
+  process could drive it. It sits in a directory the helper creates itself,
+  `root:wheel 0755`: it refuses one that is a symbolic link, not owned by root or
+  writable by group or others. The socket used to be in `/var/run`, which on a
+  stock Mac is `root:daemon 0775`, where a member of group `daemon` could swap
+  the directory and steal the app's bearer token.
 - There is no local HTTP server and no handoff token any more (before v0.7.0 the
   UI was a webview talking to a loopback API guarded by a per-launch token): the
   window and the logic share one process. The settings form cannot change the
