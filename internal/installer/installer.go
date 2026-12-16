@@ -30,19 +30,21 @@ import (
 
 // The system's own locations, as scripts/install-helper.sh uses them.
 const (
-	Label       = "com.claimward.helper"
-	AppName     = "Claimward.app"
-	appDir      = "/Applications"
-	helperDir   = "/Library/PrivilegedHelperTools"
-	helperName  = "claimward-helper"
-	daemonDir   = "/Library/LaunchDaemons"
-	configDir   = "/Library/Application Support/Claimward"
-	configName  = "helper.json"
-	socketPath  = hproto.DefaultSocketPath
-	socketDir   = "/var/db/claimward-helper"
-	launchctl   = "/bin/launchctl"
-	appExecName = "claimward-app"
-	maxConfig   = 64 << 10
+	Label      = "com.claimward.helper"
+	AppName    = "Claimward.app"
+	appDir     = "/Applications"
+	helperDir  = "/Library/PrivilegedHelperTools"
+	helperName = "claimward-helper"
+	daemonDir  = "/Library/LaunchDaemons"
+	configDir  = "/Library/Application Support/Claimward"
+	configName = "helper.json"
+	socketPath = hproto.DefaultSocketPath
+	socketDir  = "/var/db/claimward-helper"
+	// legacySocket is where a helper up to client v0.12.3 put its socket.
+	legacySocket = "/var/run/claimward-helper.sock"
+	launchctl    = "/bin/launchctl"
+	appExecName  = "claimward-app"
+	maxConfig    = 64 << 10
 )
 
 // The bounds on the source tree; variables so that the tests can lower them.
@@ -537,14 +539,14 @@ func (e *Env) replaceFile(src, dst string, mode fs.FileMode) error {
 // app in /Applications. The configuration and the approved servers stay: they
 // are the administrator's.
 func (e *Env) Uninstall() error {
-	return e.remove(e.Paths.Plist(), e.Paths.Helper(), e.Paths.Socket(), e.Paths.App())
+	return e.remove(e.Paths.Plist(), e.Paths.Helper(), e.Paths.App())
 }
 
 // UninstallHelper is Uninstall without the app in /Applications: for an app
 // that was installed in a folder of the person's, where /Applications may hold
 // another installation, which is left alone.
 func (e *Env) UninstallHelper() error {
-	return e.remove(e.Paths.Plist(), e.Paths.Helper(), e.Paths.Socket())
+	return e.remove(e.Paths.Plist(), e.Paths.Helper())
 }
 
 func (e *Env) remove(paths ...string) error {
@@ -556,13 +558,40 @@ func (e *Env) remove(paths ...string) error {
 			return err
 		}
 	}
+	if err := e.removeSocketFile(e.Paths.at(legacySocket)); err != nil {
+		return err
+	}
 	return e.removeSocketDir()
 }
 
-// removeSocketDir removes the helper's socket directory, once the socket is
-// gone. It is os.Remove, never a recursive removal: a directory that is not
-// empty, or not a plain directory (a symbolic link is left alone), is not one
-// this installer can vouch for, and is left in place.
+// dirOwner is the uid that must own the socket directory (root; a test swaps it).
+var dirOwner = uint32(0)
+
+// removeSocketFile removes p only if it is a socket, with os.Remove (never
+// recursive); absent is fine, anything else is left alone and logged.
+func (e *Env) removeSocketFile(p string) error {
+	fi, err := lstat("uninstall.lstat", p)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if fi.Mode()&fs.ModeSocket == 0 {
+		e.step("Leaving " + p + ": not a socket")
+		return nil
+	}
+	if err := os.Remove(p); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
+// removeSocketDir removes the helper's socket and its directory. The directory
+// is checked FIRST: a real directory (not a symbolic link, whose target is
+// someone else's), owned by root. Only then is the socket inside removed, with
+// os.Remove, and the directory with os.Remove: never a recursive removal. A
+// directory that is not empty, or that fails a check, is left in place.
 func (e *Env) removeSocketDir() error {
 	dir := e.Paths.SocketDir()
 	fi, err := lstat("uninstall.lstat", dir)
@@ -573,7 +602,15 @@ func (e *Env) removeSocketDir() error {
 		return err
 	}
 	if !fi.IsDir() {
+		e.step("Leaving " + dir + ": not a plain directory")
 		return nil
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || st.Uid != dirOwner {
+		e.step("Leaving " + dir + ": not owned by root")
+		return nil
+	}
+	if err := e.removeSocketFile(filepath.Join(dir, "helper.sock")); err != nil {
+		return err
 	}
 	if err := os.Remove(dir); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		e.step("Leaving " + dir + ": " + err.Error())

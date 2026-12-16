@@ -182,14 +182,29 @@ func TestInstallerE2E(t *testing.T) {
 		all := true
 		for _, p := range paths {
 			x := g.sh("test -e " + q(p) + " -o -L " + q(p))
-			if x.ok() {
+			switch testPresence(x.code) {
+			case present:
 				all = false
 				b.WriteString("PRESENT: " + p + "\n")
-			} else {
+			case absent:
 				b.WriteString("absent: " + p + "\n")
+			default:
+				all = false
+				b.WriteString("UNREAD: " + p + " (test did not answer: " + x.String() + ")\n")
 			}
 		}
 		return all, b.String()
+	}
+	// notLoaded is true only on launchctl's own "Could not find service".
+	notLoaded := func() (bool, string) {
+		lp := g.sh("sudo launchctl print " + svc)
+		switch launchctlPresence(lp.code, lp.out) {
+		case absent:
+			return true, lp.String()
+		case present:
+			return false, "LOADED: " + lp.String()
+		}
+		return false, "UNREAD: launchctl did not answer cleanly: " + lp.String()
 	}
 	reset := func(why string) {
 		g.sh("sudo " + exe + " --privileged-uninstall; sudo launchctl bootout " + svc + "; sudo rm -f " + helper + " " + plist + " " + sock + "; sudo rmdir " + sockdir + "; sudo rm -rf /Applications/Claimward.app " + q("/Library/Application Support/Claimward") + " $HOME/Applications; true")
@@ -211,6 +226,8 @@ func TestInstallerE2E(t *testing.T) {
 	r.check("P1 launchctl print: service running with a pid (after 14 s settle)", ok, out)
 	s := g.sh("test -S " + sock + " && ls -l " + sock)
 	r.check("P1 socket "+sock+" present", s.ok(), s.String()+" ; helper log: "+g.sh("sudo tail -n 3 /var/log/claimward-helper.log").out)
+	r.check("P1 socket root:admin 660 (README claim)", stat(sock) == "root:admin 660", stat(sock))
+	r.check("P1 socket directory root:wheel 755 (README claim)", stat(sockdir) == "root:wheel 755", stat(sockdir))
 	pr := g.sh(gw + "/probe available")
 	r.check("P1 helper answers (helperclient.Available)", pr.ok(), pr.String())
 
@@ -220,6 +237,8 @@ func TestInstallerE2E(t *testing.T) {
 	settle()
 	ok, out = running()
 	r.check("P2 daemon still running after re-install", ok, out)
+	pr = g.sh(gw + "/probe available")
+	r.check("P2 helper answers after re-install (helperclient.Available)", pr.ok(), pr.String())
 
 	// --- P3 ---------------------------------------------------------------------
 	reset("before P3")
@@ -250,21 +269,25 @@ func TestInstallerE2E(t *testing.T) {
 
 	// --- P4 ---------------------------------------------------------------------
 	reset("before P4")
-	installerRun("--privileged-install")
+	x = installerRun("--privileged-install")
+	r.check("P4 setup: install exit 0 and output ends OK", x.ok() && x.lastLine() == "OK", x.String())
+	settle()
+	pr = g.sh(gw + "/probe available")
+	r.check("P4 setup: helper answers before the uninstall", pr.ok(), pr.String())
 	x = installerRun("--privileged-uninstall-helper")
 	r.check("P4 uninstall-helper: exit 0 and output ends OK", x.ok() && x.lastLine() == "OK", x.String())
 	a, ae = gone(helper, plist, sock, sockdir)
 	r.check("P4 helper, plist, socket and its directory gone after helper-only uninstall", a, ae)
-	lp := g.sh("sudo launchctl print " + svc)
-	r.check("P4 launchctl print fails (service not loaded)", !lp.ok(), lp.String())
+	nl, nle := notLoaded()
+	r.check("P4 launchctl: service not loaded (Could not find service)", nl, nle)
 	ap := g.sh("test -d /Applications/Claimward.app")
 	r.check("P4 helper-only uninstall leaves /Applications/Claimward.app", ap.ok(), ap.String())
 	x = installerRun("--privileged-uninstall")
 	r.check("P4 full uninstall: exit 0 and output ends OK", x.ok() && x.lastLine() == "OK", x.String())
 	a, ae = gone(helper, plist, sock, sockdir, "/Applications/Claimward.app")
 	r.check("P4 everything gone after full uninstall (socket directory included)", a, ae)
-	lp = g.sh("sudo launchctl print " + svc)
-	r.check("P4 launchctl print fails after full uninstall", !lp.ok(), lp.String())
+	nl, nle = notLoaded()
+	r.check("P4 launchctl: service not loaded after full uninstall", nl, nle)
 
 	// --- P5 ---------------------------------------------------------------------
 	reset("before P5")
@@ -280,8 +303,8 @@ func TestInstallerE2E(t *testing.T) {
 	r.check("P5 pin mismatch: output ends ERROR naming the mismatch", x.lastLine() != "OK" && strings.HasPrefix(x.lastLine(), "ERROR") && strings.Contains(x.out, "not the one this installer was built with"), x.String())
 	a, ae = gone(helper, plist, sock, sockdir, "/Applications/Claimward.app")
 	r.check("P5 nothing installed (no helper, plist, socket, socket directory, app)", a, ae)
-	lp = g.sh("sudo launchctl print " + svc)
-	r.check("P5 no launchd service", !lp.ok(), lp.String())
+	nl, nle = notLoaded()
+	r.check("P5 no launchd service (Could not find service)", nl, nle)
 	pdest := gw + "/p5dest"
 	g.sh("mkdir -p " + q(pdest))
 	x = g.shIn(nil, 2*time.Minute, "E2E_INSTALLER_EXE="+q(texe)+" E2E_MODE=place E2E_DEST="+q(pdest)+" "+gw+"/gui.test -test.v -test.count=1 -test.run TestE2EGUIBackend")
@@ -307,7 +330,7 @@ func TestInstallerE2E(t *testing.T) {
 		}
 	}
 	mq := g.sh("/sbin/mount | grep ' " + vol + " '")
-	r.check("P6 quarantined DMG mounted by Launch Services (read-only, quarantine)", mounted && strings.Contains(mq.out, "read-only"), mq.out)
+	r.check("P6 DMG copy (quarantine xattr set above) mounted by Launch Services, read-only", mounted && strings.Contains(mq.out, "read-only"), mq.out)
 	g.sh("nohup open " + q(vol+"/Claimward Installer.app") + " >" + gw + "/open.log 2>&1 </dev/null &")
 	var pid, texePath string
 	for i := 0; i < 30 && pid == ""; i++ {
@@ -321,7 +344,7 @@ func TestInstallerE2E(t *testing.T) {
 	if pid != "" {
 		texePath = strings.TrimSpace(g.sh("ps -p " + pid + " -o command=").out)
 	}
-	r.check("P6 installer launched through `open` runs from /AppTranslocation/ (no Gatekeeper allow step was needed)", pid != "" && strings.Contains(texePath, "/AppTranslocation/"), "pid="+pid+" path="+texePath+" open.log="+g.sh("cat "+gw+"/open.log").out)
+	r.check("P6 installer launched through `open` runs from /AppTranslocation/ (guest has SIP disabled: does NOT prove a stock Mac needs no Gatekeeper allow)", pid != "" && strings.Contains(texePath, "/AppTranslocation/"), "pid="+pid+" path="+texePath+" open.log="+g.sh("cat "+gw+"/open.log").out)
 	if pid == "" {
 		r.skip("P6 SourceApp/mountSource resolution", "installer not translocated, nothing to assert")
 	} else {

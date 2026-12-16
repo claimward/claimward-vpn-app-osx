@@ -56,6 +56,40 @@ func (l *ledger) render() []string {
 	return append(out, l.results...)
 }
 
+// Presence is what a probe command answered: only a clean answer counts.
+type presence int
+
+const (
+	present presence = iota
+	absent
+	unread // the command did not answer the question (tart failure, timeout, odd status)
+)
+
+// testPresence reads the exit status of `test -e P -o -L P`: 0 present, 1
+// absent; anything else (tart exec failure, -1, the -2 timeout, 126/127, a dead
+// guest agent) is UNREAD, never "absent".
+func testPresence(code int) presence {
+	switch code {
+	case 0:
+		return present
+	case 1:
+		return absent
+	}
+	return unread
+}
+
+// launchctlPresence reads `launchctl print`: exit 0 is loaded; "Could not find
+// service" is a clean not-loaded; everything else is UNREAD.
+func launchctlPresence(code int, out string) presence {
+	if code == 0 {
+		return present
+	}
+	if code > 0 && strings.Contains(out, "Could not find service") {
+		return absent
+	}
+	return unread
+}
+
 // resolveLogDir makes the log directory absolute, once: an empty value is the
 // sibling of the repository root, a relative one is taken from the root (as
 // the Taskfile does), never from the test's own working directory e2e/.
@@ -144,5 +178,36 @@ func TestResolveLogDir(t *testing.T) {
 func TestClip(t *testing.T) {
 	if clip("  abc  ", 10) != "abc" || clip("abcdef", 3) != "abc ...[clipped]" {
 		t.Error("clip")
+	}
+}
+
+// Only a clean answer is "absent"; a tart failure, a timeout (-2) or any odd
+// status is UNREAD, which a check must fail on.
+func TestTestPresence(t *testing.T) {
+	for code, want := range map[int]presence{0: present, 1: absent, 2: unread, 126: unread, 127: unread, 255: unread, -1: unread, -2: unread} {
+		if got := testPresence(code); got != want {
+			t.Errorf("testPresence(%d) = %v, want %v", code, got, want)
+		}
+	}
+}
+
+func TestLaunchctlPresence(t *testing.T) {
+	const nf = "Could not find service \"com.claimward.helper\" in domain for system"
+	for name, c := range map[string]struct {
+		code int
+		out  string
+		want presence
+	}{
+		"loaded":                 {0, "state = running", present},
+		"not found":              {113, nf, absent},
+		"failure, no message":    {1, "", unread},
+		"tart failure":           {255, "tart: guest agent not running", unread},
+		"timeout":                {-2, "\n[timed out after 3m0s]", unread},
+		"timeout quoting the id": {-2, nf, unread},
+		"unrelated failure":      {1, "Operation not permitted", unread},
+	} {
+		if got := launchctlPresence(c.code, c.out); got != c.want {
+			t.Errorf("%s: got %v, want %v", name, got, c.want)
+		}
 	}
 }

@@ -238,6 +238,10 @@ idempotence, the GUI back-end path, both uninstalls, a pin mismatch and App
 Translocation. It is behind the `e2e` build tag and writes its log outside the
 repository (`../claimward-vpn-app-osx-e2e-logs`, or `E2E_LOGDIR`). It does not
 test the authorization dialog itself (the right is set to allow in the guest).
+The guest also has SIP disabled, so the Translocation check does not prove that
+a stock Mac needs no Gatekeeper allow step. An absence check counts only a clean
+"not there" answer (`test` exit 1, launchctl "Could not find service"); a failed
+`tart exec`, a timeout or any other status is reported UNREAD and fails.
 
 **Residual risk.** Without a code signature there is nothing to check the
 installer itself against: an installer executable (or DMG) swapped **before** it

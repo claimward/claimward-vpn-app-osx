@@ -330,15 +330,7 @@ func TestUninstall(t *testing.T) {
 	if err := e.Install(writeApp(t, t.TempDir()), helperConfig(t, e, []string{"https://vpn.example.org"})); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(e.Paths.Socket(), nil, 0o600); err != nil {
-		// The socket's directory may not exist.
-		if err := os.MkdirAll(filepath.Dir(e.Paths.Socket()), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(e.Paths.Socket(), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
+	makeSocket(t, e.Paths.Socket())
 	rec.runs = nil
 	if err := e.Uninstall(); err != nil {
 		t.Fatal(err)
@@ -369,9 +361,7 @@ func TestUninstallSocketDir(t *testing.T) {
 		if err := os.MkdirAll(e.Paths.SocketDir(), 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(e.Paths.Socket(), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
+		makeSocket(t, e.Paths.Socket())
 		return e
 	}
 	for name, run := range map[string]func(*Env) error{
@@ -410,6 +400,13 @@ func TestUninstallSocketDir(t *testing.T) {
 		rec := &recorder{}
 		e, _ := rec.env(t)
 		target := t.TempDir()
+		// What a root uninstall must not touch: a socket and a file inside the
+		// link's target, under the helper's own name.
+		makeSocket(t, filepath.Join(target, "helper.sock"))
+		keep := filepath.Join(target, "keep")
+		if err := os.WriteFile(keep, []byte("precious"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.MkdirAll(filepath.Dir(e.Paths.SocketDir()), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -422,8 +419,59 @@ func TestUninstallSocketDir(t *testing.T) {
 		if _, err := os.Lstat(e.Paths.SocketDir()); err != nil {
 			t.Errorf("the link was removed: %v", err)
 		}
-		if _, err := os.Lstat(target); err != nil {
-			t.Errorf("its target was removed: %v", err)
+		if b, err := os.ReadFile(keep); err != nil || string(b) != "precious" {
+			t.Errorf("the target's content changed: %q %v", b, err)
+		}
+		if _, err := os.Lstat(filepath.Join(target, "helper.sock")); err != nil {
+			t.Errorf("the socket inside the link's target was removed: %v", err)
+		}
+	})
+	t.Run("a directory not owned by root is left alone", func(t *testing.T) {
+		e := setup(t)
+		dirOwner++
+		defer func() { dirOwner-- }()
+		if err := e.Uninstall(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(e.Paths.Socket()); err != nil {
+			t.Errorf("a socket in a directory that is not root's was removed: %v", err)
+		}
+	})
+	t.Run("something that is not a socket is left alone", func(t *testing.T) {
+		e := setup(t)
+		if err := os.Remove(e.Paths.Socket()); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(e.Paths.Socket(), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.Uninstall(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(e.Paths.Socket()); err != nil {
+			t.Errorf("a regular file was removed as if it were the socket: %v", err)
+		}
+	})
+	t.Run("a socket left by an older helper is removed", func(t *testing.T) {
+		rec := &recorder{}
+		e, _ := rec.env(t)
+		old := e.Paths.at(legacySocket)
+		makeSocket(t, old)
+		if err := e.Uninstall(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(old); err == nil {
+			t.Error("the legacy socket remains")
+		}
+		// A file of that name that is not a socket stays.
+		if err := os.WriteFile(old, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := e.UninstallHelper(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(old); err != nil {
+			t.Errorf("a regular file at the legacy path was removed: %v", err)
 		}
 	})
 	t.Run("a file in its place is left alone", func(t *testing.T) {
@@ -435,10 +483,8 @@ func TestUninstallSocketDir(t *testing.T) {
 		if err := os.WriteFile(e.Paths.SocketDir(), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// Removing the socket beneath it fails (not a directory): refused, not
-		// worked around, and the file is still there.
-		if err := e.Uninstall(); err == nil {
-			t.Error("a file in the socket directory's place did not stop the uninstall")
+		if err := e.Uninstall(); err != nil {
+			t.Fatal(err)
 		}
 		if _, err := os.Lstat(e.Paths.SocketDir()); err != nil {
 			t.Errorf("the file was removed: %v", err)
