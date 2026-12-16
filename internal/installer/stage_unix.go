@@ -104,3 +104,15 @@ func (e *Env) verifyStaged(dir, helper, cfg string) ([]string, error) {
 	}
 	return ParseServers(b)
 }
+
+// PrecheckSource is the unprivileged early refusal: the helper of the app that
+// is about to be copied into the person's folder must be the one p was built
+// with, so a changed or unpinned bundle is refused before anything is placed.
+// It decides nothing for root, which stages and hashes again.
+func PrecheckSource(src string, p Pin) error {
+	sum, err := hashFile(filepath.Join(src, "Contents", "MacOS", helperName))
+	if err != nil {
+		return err
+	}
+	return p.checkHelper(sum)
+}

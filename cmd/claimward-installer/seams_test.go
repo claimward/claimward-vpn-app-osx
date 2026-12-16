@@ -187,3 +187,24 @@ func TestPlaceApp(t *testing.T) {
 		t.Fatal("a missing Claimward.app was installed")
 	}
 }
+
+// An installer built without the digest of its helper places nothing: the pin
+// is checked before the copy into the person's folder, not only by root after.
+func TestPlaceAppChecksThePinBeforePlacing(t *testing.T) {
+	root := t.TempDir()
+	exe := filepath.Join(root, "I.app", "Contents", "MacOS", "i")
+	helper := filepath.Join(root, installer.AppName, "Contents", "MacOS", "claimward-helper")
+	if err := os.MkdirAll(filepath.Dir(helper), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(helper, []byte("helper"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dest := t.TempDir()
+	if err := placeApp(exe)(dest); !errors.Is(err, installer.ErrNoPin) {
+		t.Fatalf("placeApp: %v, want ErrNoPin", err)
+	}
+	if _, err := os.Lstat(filepath.Join(dest, installer.AppName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("an app was placed despite the refusal: %v", err)
+	}
+}

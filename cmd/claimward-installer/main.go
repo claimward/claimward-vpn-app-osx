@@ -165,6 +165,10 @@ func placeApp(exe string) func(dir string) error {
 		if err != nil {
 			return err
 		}
+		// The pin is checked before anything is placed; root checks it again.
+		if err := installer.PrecheckSource(src, installer.BuiltPin()); err != nil {
+			return err
+		}
 		_, err = installer.InstallApp(src, dir)
 		return err
 	}
