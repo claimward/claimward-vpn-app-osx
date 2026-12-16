@@ -409,6 +409,7 @@ func TestFailedUpgradeRestartsTheHelper(t *testing.T) {
 func TestUninstallHelperKeepsTheApp(t *testing.T) {
 	var rec recorder
 	e, _ := rec.env(t)
+	ownedBy(t, rootUID)
 	makeSocket(t, e.Paths.Socket())
 	for _, p := range []string{e.Paths.Plist(), e.Paths.Helper(), filepath.Join(e.Paths.App(), "Contents", "x")} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {

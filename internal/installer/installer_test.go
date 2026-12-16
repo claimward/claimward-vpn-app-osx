@@ -330,6 +330,7 @@ func TestUninstall(t *testing.T) {
 	if err := e.Install(writeApp(t, t.TempDir()), helperConfig(t, e, []string{"https://vpn.example.org"})); err != nil {
 		t.Fatal(err)
 	}
+	ownedBy(t, rootUID)
 	makeSocket(t, e.Paths.Socket())
 	rec.runs = nil
 	if err := e.Uninstall(); err != nil {
@@ -355,7 +356,13 @@ func TestUninstall(t *testing.T) {
 // The socket directory goes with the socket, but only when it is a plain,
 // empty directory: anything else is not something this installer vouches for.
 func TestUninstallSocketDir(t *testing.T) {
+	if socketDir == "" {
+		t.Skip("no managed socket directory off macOS")
+	}
+	// Each test is the owner root has in production (rootUID, which no test
+	// changes) unless it says otherwise.
 	setup := func(t *testing.T) *Env {
+		ownedBy(t, rootUID)
 		rec := &recorder{}
 		e, _ := rec.env(t)
 		if err := os.MkdirAll(e.Paths.SocketDir(), 0o755); err != nil {
@@ -428,13 +435,36 @@ func TestUninstallSocketDir(t *testing.T) {
 	})
 	t.Run("a directory not owned by root is left alone", func(t *testing.T) {
 		e := setup(t)
-		dirOwner++
-		defer func() { dirOwner-- }()
+		ownedBy(t, rootUID+501)
 		if err := e.Uninstall(); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := os.Lstat(e.Paths.Socket()); err != nil {
 			t.Errorf("a socket in a directory that is not root's was removed: %v", err)
+		}
+	})
+	t.Run("a directory writable by group or others is left alone", func(t *testing.T) {
+		for _, mode := range []os.FileMode{0o775, 0o757, 0o777} {
+			e := setup(t)
+			if err := os.Chmod(e.Paths.SocketDir(), mode); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Uninstall(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(e.Paths.Socket()); err != nil {
+				t.Errorf("mode %o: a socket in a directory the helper would refuse was removed: %v", mode, err)
+			}
+			// 0755 and 0700 are what the helper accepts.
+			if err := os.Chmod(e.Paths.SocketDir(), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.Uninstall(); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(e.Paths.SocketDir()); err == nil {
+				t.Errorf("mode %o then 0755: the directory remains", mode)
+			}
 		}
 	})
 	t.Run("something that is not a socket is left alone", func(t *testing.T) {

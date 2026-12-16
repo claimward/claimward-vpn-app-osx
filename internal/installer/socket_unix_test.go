@@ -3,14 +3,22 @@
 package installer
 
 import (
+	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-// Tests own the directories they make, so they stand in for root.
-func init() { dirOwner = uint32(os.Getuid()) }
+// ownedBy makes every directory the installer examines look as if uid owned it,
+// for the one test: a test cannot make a directory that root owns, and the
+// installer's own value (rootUID) stays what production uses.
+func ownedBy(t *testing.T, uid uint32) {
+	t.Helper()
+	old := ownerOf
+	ownerOf = func(fs.FileInfo) (uint32, bool) { return uid, true }
+	t.Cleanup(func() { ownerOf = old })
+}
 
 // makeSocket makes a real unix socket file at p. A socket path is limited to
 // about 104 bytes, longer than a test directory, so it is bound by a relative

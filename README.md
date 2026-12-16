@@ -241,7 +241,10 @@ test the authorization dialog itself (the right is set to allow in the guest).
 The guest also has SIP disabled, so the Translocation check does not prove that
 a stock Mac needs no Gatekeeper allow step. An absence check counts only a clean
 "not there" answer (`test` exit 1, launchctl "Could not find service"); a failed
-`tart exec`, a timeout or any other status is reported UNREAD and fails.
+`tart exec`, a timeout or any other status is reported UNREAD and fails (what
+`tart exec` returns when the guest agent itself fails has not been measured, so
+it is UNREAD like the rest). The log records the git HEAD, whether the worktree
+was clean, and whether `E2E_DMG` overrode the default DMG.
 
 **Residual risk.** Without a code signature there is nothing to check the
 installer itself against: an installer executable (or DMG) swapped **before** it

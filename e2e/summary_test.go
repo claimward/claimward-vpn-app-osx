@@ -78,6 +78,34 @@ func testPresence(code int) presence {
 	return unread
 }
 
+// What `tart exec` returns when the guest agent itself fails (as opposed to a
+// missing or stopped VM, 2, or the timeout, -2) has NOT been measured, so every
+// code other than 0 and 1 is UNREAD; a guest-agent failure that exits 1 would
+// read as "absent", which is why the checks that matter also assert presence
+// first (the install steps) and the log keeps each command's output.
+
+// worktreeState reads `git status --porcelain`: clean only when git answered
+// (exit 0) with no output; a dirty tree names how many paths; a git failure is
+// UNREAD. It says whether the commit in the log is the code that was tested.
+func worktreeState(code int, out string) string {
+	if code != 0 {
+		return fmt.Sprintf("UNREAD (git status exit %d)", code)
+	}
+	if strings.TrimSpace(out) == "" {
+		return "clean"
+	}
+	paths := strings.Count(strings.TrimRight(out, "\n"), "\n") + 1
+	return fmt.Sprintf("DIRTY (%d paths differ from HEAD)", paths)
+}
+
+// dmgSource says where the DMG under test came from.
+func dmgSource(env, def string) string {
+	if env == "" {
+		return "default " + def
+	}
+	return "E2E_DMG override " + env + " (the default would be " + def + ")"
+}
+
 // launchctlPresence reads `launchctl print`: exit 0 is loaded; "Could not find
 // service" is a clean not-loaded; everything else is UNREAD.
 func launchctlPresence(code int, out string) presence {
@@ -183,6 +211,35 @@ func TestClip(t *testing.T) {
 
 // Only a clean answer is "absent"; a tart failure, a timeout (-2) or any odd
 // status is UNREAD, which a check must fail on.
+func TestWorktreeState(t *testing.T) {
+	for _, c := range []struct {
+		code int
+		out  string
+		want string
+	}{
+		{0, "", "clean"},
+		{0, "\n", "clean"},
+		{0, " M a.go\n", "DIRTY (1 paths differ from HEAD)"},
+		{0, " M a.go\n?? b\n", "DIRTY (2 paths differ from HEAD)"},
+		{128, "", "UNREAD (git status exit 128)"},
+		{-2, " M a.go\n", "UNREAD (git status exit -2)"},
+	} {
+		if got := worktreeState(c.code, c.out); got != c.want {
+			t.Errorf("worktreeState(%d, %q) = %q, want %q", c.code, c.out, got, c.want)
+		}
+	}
+}
+
+func TestDMGSource(t *testing.T) {
+	if got := dmgSource("", "/r/dist/x.dmg"); got != "default /r/dist/x.dmg" {
+		t.Errorf("default: %q", got)
+	}
+	got := dmgSource("/o/y.dmg", "/r/dist/x.dmg")
+	if !strings.Contains(got, "E2E_DMG override /o/y.dmg") || !strings.Contains(got, "/r/dist/x.dmg") {
+		t.Errorf("override: %q", got)
+	}
+}
+
 func TestTestPresence(t *testing.T) {
 	for code, want := range map[int]presence{0: present, 1: absent, 2: unread, 126: unread, 127: unread, 255: unread, -1: unread, -2: unread} {
 		if got := testPresence(code); got != want {
