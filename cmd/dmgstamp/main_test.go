@@ -102,11 +102,59 @@ func TestRunWritesTheStampOfTheFile(t *testing.T) {
 	}
 }
 
+// Each refusal is read by its message, since a later step would also fail on
+// the same input and hide a refusal that had been removed.
 func TestRunArguments(t *testing.T) {
+	d := t.TempDir()
+	dmg := filepath.Join(d, "a.dmg")
+	out := filepath.Join(d, "a.dmg.head")
+	if err := os.WriteFile(dmg, []byte("bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var se bytes.Buffer
-	for _, args := range [][]string{{}, {"-dmg", "x"}, {"-dmg", "x", "-out", "y", "z"}, {"-dmg", "/nonexistent", "-out", "y"}} {
-		if err := run(args, &se, fakeGit("", 0, nil)); err == nil {
-			t.Errorf("run(%v) accepted", args)
+	for _, c := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-bogus"}, "flag provided but not defined"},
+		{[]string{}, "are required"},
+		{[]string{"-dmg", dmg}, "are required"},
+		{[]string{"-out", out}, "are required"},
+		{[]string{"-dmg", dmg, "-out", out, "extra"}, "unexpected argument"},
+		{[]string{"-dmg", filepath.Join(d, "none"), "-out", out}, "no such file"},
+	} {
+		err := run(c.args, &se, fakeGit("", 0, nil))
+		if err == nil || !strings.Contains(err.Error(), c.want) {
+			t.Errorf("run(%v) = %v; want an error with %q", c.args, err, c.want)
 		}
+	}
+	if _, err := os.Stat(out); err == nil {
+		t.Error("a refused run wrote a stamp")
+	}
+}
+
+func TestRevParseCannotRun(t *testing.T) {
+	git := func(args ...string) (string, int, error) {
+		if args[0] == "rev-parse" {
+			return head, 0, errors.New("cannot run")
+		}
+		return "", 0, nil
+	}
+	if got, err := stamp([]byte("x"), git); err == nil {
+		t.Errorf("stamp = %q, nil; want an error", got)
+	}
+}
+
+// execGit reports git's own exit code with no error, and an error only when git
+// cannot run at all.
+func TestExecGit(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("GIT_CEILING_DIRECTORIES", filepath.Dir(t.TempDir()))
+	if _, code, err := execGit("rev-parse", "HEAD"); err != nil || code == 0 {
+		t.Errorf("rev-parse outside a repository: code %d, err %v; want a non-zero code and no error", code, err)
+	}
+	t.Setenv("PATH", t.TempDir())
+	if _, _, err := execGit("status"); err == nil {
+		t.Error("a git that cannot run was not an error")
 	}
 }
