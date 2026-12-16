@@ -66,8 +66,13 @@ const (
 )
 
 // testPresence reads the exit status of `test -e P -o -L P`: 0 present, 1
-// absent; anything else (tart exec failure, -1, the -2 timeout, 126/127, a dead
-// guest agent) is UNREAD, never "absent".
+// absent; every other code (a stopped VM, 2; -1; the -2 timeout; 126/127) is
+// UNREAD, never "absent".
+//
+// What `tart exec` returns when the guest agent itself fails has NOT been
+// measured. If it exits 1 it reads as "absent", which is why the checks that
+// matter also assert presence first (the install steps) and the log keeps each
+// command's output; any other code is UNREAD.
 func testPresence(code int) presence {
 	switch code {
 	case 0:
@@ -78,15 +83,11 @@ func testPresence(code int) presence {
 	return unread
 }
 
-// What `tart exec` returns when the guest agent itself fails (as opposed to a
-// missing or stopped VM, 2, or the timeout, -2) has NOT been measured, so every
-// code other than 0 and 1 is UNREAD; a guest-agent failure that exits 1 would
-// read as "absent", which is why the checks that matter also assert presence
-// first (the install steps) and the log keeps each command's output.
-
-// worktreeState reads `git status --porcelain`: clean only when git answered
-// (exit 0) with no output; a dirty tree names how many paths; a git failure is
-// UNREAD. It says whether the commit in the log is the code that was tested.
+// worktreeState reads `git status --porcelain --untracked-files=all
+// --ignore-submodules=none`: clean only when git answered (exit 0) with no
+// output; a dirty tree names how many paths; a git failure is UNREAD. It says
+// whether the tracked and untracked sources equal HEAD, NOT that the DMG (in the
+// gitignored dist/) was built from them: that is dmgBuild's job.
 func worktreeState(code int, out string) string {
 	if code != 0 {
 		return fmt.Sprintf("UNREAD (git status exit %d)", code)
@@ -96,6 +97,27 @@ func worktreeState(code int, out string) string {
 	}
 	paths := strings.Count(strings.TrimRight(out, "\n"), "\n") + 1
 	return fmt.Sprintf("DIRTY (%d paths differ from HEAD)", paths)
+}
+
+// dmgBuild reads dist/Claimward-Installer.dmg.head, written by `task
+// dmg:installer` as "<HEAD> clean|dirty", against the HEAD under test. It
+// returns the sentence for the log and whether the DMG may be trusted to be the
+// code of HEAD; an absent or odd stamp is UNREAD, never a pass.
+func dmgBuild(stamp, head string) (string, bool) {
+	f := strings.Fields(stamp)
+	if len(f) == 0 {
+		return "UNREAD (no build stamp: run `task dmg:installer`)", false
+	}
+	if len(f) != 2 || (f[1] != "clean" && f[1] != "dirty") {
+		return fmt.Sprintf("UNREAD (unreadable build stamp %q)", strings.TrimSpace(stamp)), false
+	}
+	if f[0] != head {
+		return "built from " + f[0] + ", NOT HEAD", false
+	}
+	if f[1] == "dirty" {
+		return "built from HEAD but the worktree was DIRTY at build", false
+	}
+	return "built from HEAD, clean worktree", true
 }
 
 // dmgSource says where the DMG under test came from.
@@ -209,8 +231,6 @@ func TestClip(t *testing.T) {
 	}
 }
 
-// Only a clean answer is "absent"; a tart failure, a timeout (-2) or any odd
-// status is UNREAD, which a check must fail on.
 func TestWorktreeState(t *testing.T) {
 	for _, c := range []struct {
 		code int
@@ -240,6 +260,28 @@ func TestDMGSource(t *testing.T) {
 	}
 }
 
+func TestDMGBuild(t *testing.T) {
+	const h = "6f10ff1d007e8b35ca884654576c7f5b8794316b"
+	for _, c := range []struct {
+		stamp, head string
+		ok          bool
+		want        string
+	}{
+		{h + " clean\n", h, true, "built from HEAD, clean worktree"},
+		{h + " dirty\n", h, false, "built from HEAD but the worktree was DIRTY at build"},
+		{"deadbeef clean\n", h, false, "built from deadbeef, NOT HEAD"},
+		{"", h, false, "UNREAD (no build stamp: run `task dmg:installer`)"},
+		{"garbage\n", h, false, "UNREAD (unreadable build stamp \"garbage\")"},
+	} {
+		got, ok := dmgBuild(c.stamp, c.head)
+		if got != c.want || ok != c.ok {
+			t.Errorf("dmgBuild(%q) = %q, %v; want %q, %v", c.stamp, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+// Only a clean answer is "absent"; a tart failure, a timeout (-2) or any odd
+// status is UNREAD, which a check must fail on.
 func TestTestPresence(t *testing.T) {
 	for code, want := range map[int]presence{0: present, 1: absent, 2: unread, 126: unread, 127: unread, 255: unread, -1: unread, -2: unread} {
 		if got := testPresence(code); got != want {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -357,6 +358,9 @@ func TestUninstall(t *testing.T) {
 // empty directory: anything else is not something this installer vouches for.
 func TestUninstallSocketDir(t *testing.T) {
 	if socketDir == "" {
+		if runtime.GOOS == "darwin" {
+			t.Fatal("no managed socket directory on macOS: this test would skip silently")
+		}
 		t.Skip("no managed socket directory off macOS")
 	}
 	// Each test is the owner root has in production (rootUID, which no test

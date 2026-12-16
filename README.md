@@ -242,9 +242,14 @@ The guest also has SIP disabled, so the Translocation check does not prove that
 a stock Mac needs no Gatekeeper allow step. An absence check counts only a clean
 "not there" answer (`test` exit 1, launchctl "Could not find service"); a failed
 `tart exec`, a timeout or any other status is reported UNREAD and fails (what
-`tart exec` returns when the guest agent itself fails has not been measured, so
-it is UNREAD like the rest). The log records the git HEAD, whether the worktree
-was clean, and whether `E2E_DMG` overrode the default DMG.
+`tart exec` returns when the guest agent itself fails has not been measured: a
+failure that exits 1 would read as "absent", any other code is UNREAD, which is
+why the install steps assert presence first). The log records the git HEAD,
+whether the worktree (untracked files included) was clean, whether `E2E_DMG`
+overrode the default DMG, and whether the default DMG was built from that HEAD
+on a clean worktree (`task dmg:installer` writes
+`dist/Claimward-Installer.dmg.head`; a missing, foreign or dirty stamp stops the
+run).
 
 **Residual risk.** Without a code signature there is nothing to check the
 installer itself against: an installer executable (or DMG) swapped **before** it

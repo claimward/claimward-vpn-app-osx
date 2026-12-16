@@ -47,8 +47,13 @@ const (
 )
 
 // socketDir is the client's managed socket directory: empty off macOS. A
-// variable so that a test can take the path of a platform without one.
-var socketDir = hproto.ManagedSocketDir
+// constant, so that no `-ldflags -X` can repoint what root removes.
+const socketDir = hproto.ManagedSocketDir
+
+// managedSocketDir is what SocketDir reads. A func variable, which a linker flag
+// cannot rewrite (it only sets string variables), so that a test can take the
+// path of a platform without a managed directory.
+var managedSocketDir = func() string { return socketDir }
 
 // The bounds on the source tree; variables so that the tests can lower them.
 var (
@@ -104,10 +109,11 @@ func (p Paths) Socket() string { return p.at(socketPath) }
 // 0755 on macOS). Off macOS the socket sits in /var/run, which is not ours, and
 // SocketDir is "".
 func (p Paths) SocketDir() string {
-	if socketDir == "" {
+	dir := managedSocketDir()
+	if dir == "" {
 		return ""
 	}
-	return p.at(socketDir)
+	return p.at(dir)
 }
 
 // Env is what the installer needs from the system.

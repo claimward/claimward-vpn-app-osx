@@ -54,9 +54,9 @@ func makeSocket(t *testing.T, p string) {
 // Off macOS there is no managed directory: SocketDir is "", and an uninstall
 // must neither look at nor remove the root it would otherwise have named.
 func TestNoManagedSocketDir(t *testing.T) {
-	old := socketDir
-	socketDir = ""
-	t.Cleanup(func() { socketDir = old })
+	old := managedSocketDir
+	managedSocketDir = func() string { return "" }
+	t.Cleanup(func() { managedSocketDir = old })
 	rec := &recorder{}
 	e, _ := rec.env(t)
 	if got := e.Paths.SocketDir(); got != "" {
@@ -92,6 +92,28 @@ func TestOwnerOf(t *testing.T) {
 	}
 	if _, ok := ownerOf(noSys{fi}); ok {
 		t.Error("a FileInfo without a system stat was read as owned")
+	}
+}
+
+// A directory whose owner cannot be read is left in place: the guard fails
+// closed. The owner reported alongside is root's, so only the `ok` can refuse.
+func TestSocketDirUnreadableOwnerIsKept(t *testing.T) {
+	if socketDir == "" {
+		t.Skip("no managed socket directory off macOS")
+	}
+	old := ownerOf
+	ownerOf = func(fs.FileInfo) (uint32, bool) { return rootUID, false }
+	t.Cleanup(func() { ownerOf = old })
+	rec := &recorder{}
+	e, _ := rec.env(t)
+	if err := os.MkdirAll(e.Paths.SocketDir(), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Uninstall(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(e.Paths.SocketDir()); err != nil {
+		t.Errorf("a directory with an unreadable owner was removed: %v", err)
 	}
 }
 

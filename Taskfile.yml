@@ -159,7 +159,7 @@ tasks:
           STAGE="$(mktemp -d)"
           cp -R dist/Claimward.app "$STAGE/"
           cp -R "dist/Claimward Installer.app" "$STAGE/"
-          rm -f dist/Claimward-Installer.dmg
+          rm -f dist/Claimward-Installer.dmg dist/Claimward-Installer.dmg.head
           hdiutil create -volname "Claimward" -srcfolder "$STAGE" \
             -ov -format UDZO -fs HFS+ dist/Claimward-Installer.dmg >/dev/null
           rm -rf "$STAGE"
@@ -175,6 +175,11 @@ tasks:
             echo "  installer: $WANT" >&2
             exit 1
           fi
+          # Bind the DMG to the commit it was built from: "<HEAD> clean" or
+          # "<HEAD> dirty", read by the e2e test (a clean worktree alone says
+          # nothing about a gitignored dist/ built earlier).
+          if [ -z "$(git status --porcelain --untracked-files=all --ignore-submodules=none)" ]; then S=clean; else S=dirty; fi
+          echo "$(git rev-parse HEAD) $S" > dist/Claimward-Installer.dmg.head
           echo "built dist/Claimward-Installer.dmg ($(du -h dist/Claimward-Installer.dmg | cut -f1))"
         silent: true
 
