@@ -490,6 +490,59 @@ func TestUninstallSocketDir(t *testing.T) {
 			t.Errorf("the file was removed: %v", err)
 		}
 	})
+	// Each lstat of the three places is read on its own: an unreadable one is an
+	// error, whichever of them it is.
+	t.Run("an unreadable lstat of each place is an error", func(t *testing.T) {
+		for name, pick := range map[string]func(*Env) string{
+			"the socket directory": func(e *Env) string { return e.Paths.SocketDir() },
+			"the socket inside":    func(e *Env) string { return e.Paths.Socket() },
+			"the legacy socket":    func(e *Env) string { return e.Paths.at(legacySocket) },
+		} {
+			e := setup(t)
+			makeSocket(t, e.Paths.at(legacySocket))
+			bad := pick(e)
+			fault = func(op, path string) error {
+				if op == "uninstall.lstat" && path == bad {
+					return errors.New("injected")
+				}
+				return nil
+			}
+			err := e.Uninstall()
+			fault = nil
+			if err == nil {
+				t.Errorf("%s: a failing lstat was ignored", name)
+			}
+		}
+	})
+	t.Run("a socket that cannot be removed is an error", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can remove anything")
+		}
+		e := setup(t)
+		if err := os.Chmod(e.Paths.SocketDir(), 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(e.Paths.SocketDir(), 0o755)
+		if err := e.Uninstall(); err == nil {
+			t.Error("a socket that stayed was reported as removed")
+		}
+	})
+	t.Run("a legacy socket that cannot be removed is an error", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root can remove anything")
+		}
+		rec := &recorder{}
+		e, _ := rec.env(t)
+		old := e.Paths.at(legacySocket)
+		makeSocket(t, old)
+		if err := os.Chmod(filepath.Dir(old), 0o555); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(filepath.Dir(old), 0o755)
+		if err := e.Uninstall(); err == nil {
+			t.Error("a legacy socket that stayed was reported as removed")
+		}
+	})
 	t.Run("an unreadable lstat is an error", func(t *testing.T) {
 		e := setup(t)
 		fault = func(op, path string) error {
