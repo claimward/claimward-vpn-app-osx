@@ -62,7 +62,7 @@ jobs:
           done
           # Stapling rewrites the installer DMG, so the stamp's digest is of the
           # old bytes: stamp it again (stampcheck below refuses a stale one).
-          pkgx +go.dev go run ./cmd/dmgstamp -dmg dist/Claimward-Installer.dmg -out dist/Claimward-Installer.dmg.head
+          pkgx +go.dev go run ./cmd/dmgstamp --dmg dist/Claimward-Installer.dmg --out dist/Claimward-Installer.dmg.head
 
       # The installer DMG is attached only if its stamp names this commit, says
       # "clean" and carries the digest of the bytes being attached.
