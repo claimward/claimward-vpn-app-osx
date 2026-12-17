@@ -5,58 +5,95 @@
 // trusts the DMG. `task dmg:installer` runs it after hdiutil, so the digest is of
 // the bytes that ship.
 //
-//	dmgstamp -dmg dist/Claimward-Installer.dmg -out dist/Claimward-Installer.dmg.head
+//	dmgstamp --dmg dist/Claimward-Installer.dmg --out dist/Claimward-Installer.dmg.head
 //
 // A git that fails is an error and no stamp is written: a failed `git status`
 // is never read as a clean worktree. "clean" is sampled when the stamp is
-// written; ignored files (go.work, a gitignored dist/) are not covered.
+// written. Untracked files are listed with no exclusion source at all (no
+// .gitignore, .git/info/exclude or core.excludesFile), so none can hide itself or
+// a neighbour: any untracked file outside bin/, dist/ and .task/ makes the stamp
+// "dirty". The working directory must be the top of its git worktree
+// (rev-parse --show-toplevel), so core.worktree or a subdirectory is refused. A tracked
+// file marked `--skip-worktree` or `--assume-unchanged` (so also a sparse
+// checkout) is invisible to `git status`, so it is read from `git ls-files -v`
+// and the stamp is "dirty". git runs without fsmonitor or untracked cache, with
+// the GIT_ environment scrubbed, in the working directory (see internal/worktree).
+// --out is refused when it is a symlink, and the stamp is written to a temporary
+// file renamed into place, so nothing is ever written through a link.
 package main
 
 import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"flag"
 	"fmt"
-	"io"
 	"os"
-	"os/exec"
 	"strings"
+
+	"github.com/claimward/claimward-vpn-app-osx/internal/safewrite"
+	"github.com/claimward/claimward-vpn-app-osx/internal/worktree"
+	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
-var osExit = os.Exit
+var (
+	osExit = os.Exit
+	getwd  = os.Getwd
+)
 
 // gitRun runs git with args and returns its output and exit code; err is set
 // when git could not be run at all.
 type gitRun func(args ...string) (out string, code int, err error)
 
+// execGit runs git in the working directory of the process, with no fsmonitor
+// and none of the GIT_ variables that point git elsewhere (see worktree.Run).
 func execGit(args ...string) (string, int, error) {
-	c := exec.Command("git", args...)
-	b, err := c.Output()
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		return string(b), ee.ExitCode(), nil
+	wd, err := getwd()
+	if err != nil {
+		return "", 0, err
 	}
-	return string(b), 0, err
+	return worktree.Run(wd, args...)
 }
 
 func main() {
-	if err := run(os.Args[1:], os.Stderr, execGit); err != nil {
+	if err := RootCmd().Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, "dmgstamp:", err)
 		osExit(1)
 	}
 }
 
-// worktree is "clean" only when git status answered (exit 0) with no output.
-func worktree(git gitRun) (string, error) {
-	out, code, err := git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+// RootCmd returns the command; tests drive it with SetArgs/SetOut/SetErr.
+func RootCmd() *cobra.Command { return newRootCmd(execGit) }
+
+func newRootCmd(git gitRun) *cobra.Command {
+	var dmg, out string
+	cmd := &cobra.Command{
+		Use:           "dmgstamp --dmg FILE --out FILE",
+		Short:         "Write the build stamp of the installer DMG",
+		SilenceUsage:  true,
+		SilenceErrors: true,
+		Args:          cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			return run(dmg, out, git)
+		},
+	}
+	cmd.Flags().StringVar(&dmg, "dmg", "", "the DMG to stamp")
+	cmd.Flags().StringVar(&out, "out", "", "where to write the stamp (not a symlink)")
+	return cmd
+}
+
+// state is "clean" only when git status answered (exit 0) with no output AND
+// no tracked file is marked skip-worktree or assume-unchanged, which git status
+// does not report; any such file makes it "dirty".
+func state(git gitRun) (string, error) {
+	wd, err := getwd()
 	if err != nil {
-		return "", fmt.Errorf("git status: %w", err)
+		return "", err
 	}
-	if code != 0 {
-		return "", fmt.Errorf("git status exited %d", code)
+	r, err := worktree.Check(wd, worktree.Runner(git))
+	if err != nil {
+		return "", err
 	}
-	if strings.TrimSpace(out) == "" {
+	if r.Clean() {
 		return "clean", nil
 	}
 	return "dirty", nil
@@ -71,29 +108,19 @@ func stamp(dmg []byte, git gitRun) (string, error) {
 	if code != 0 || head == "" {
 		return "", fmt.Errorf("git rev-parse HEAD exited %d", code)
 	}
-	state, err := worktree(git)
+	wt, err := state(git)
 	if err != nil {
 		return "", err
 	}
 	h := sha256.Sum256(dmg)
-	return head + " " + state + " " + hex.EncodeToString(h[:]) + "\n", nil
+	return head + " " + wt + " " + hex.EncodeToString(h[:]) + "\n", nil
 }
 
-func run(args []string, stderr io.Writer, git gitRun) error {
-	fs := flag.NewFlagSet("dmgstamp", flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	dmg := fs.String("dmg", "", "the DMG to stamp")
-	out := fs.String("out", "", "where to write the stamp")
-	if err := fs.Parse(args); err != nil {
-		return err
+func run(dmg, out string, git gitRun) error {
+	if dmg == "" || out == "" {
+		return errors.New("--dmg and --out are required")
 	}
-	if fs.NArg() != 0 {
-		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
-	}
-	if *dmg == "" || *out == "" {
-		return errors.New("-dmg and -out are required")
-	}
-	b, err := os.ReadFile(*dmg)
+	b, err := os.ReadFile(dmg)
 	if err != nil {
 		return err
 	}
@@ -101,5 +128,5 @@ func run(args []string, stderr io.Writer, git gitRun) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(*out, []byte(s), 0o644)
+	return safewrite.File(out, []byte(s), 0o644)
 }

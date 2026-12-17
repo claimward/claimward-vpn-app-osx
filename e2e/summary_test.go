@@ -6,10 +6,13 @@ package e2e
 // plain `go test ./...` checks them without a VM.
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/claimward/claimward-vpn-app-osx/internal/worktree"
 )
 
 // groups are the check families the e2e test must run; one that left no
@@ -83,20 +86,28 @@ func testPresence(code int) presence {
 	return unread
 }
 
-// worktreeState reads `git status --porcelain --untracked-files=all
-// --ignore-submodules=none`: clean only when git answered (exit 0) with no
-// output; a dirty tree names how many paths; a git failure is UNREAD. It says
-// whether the tracked and untracked sources equal HEAD, NOT that the DMG (in the
-// gitignored dist/) was built from them: that is dmgBuild's job.
-func worktreeState(code int, out string) string {
-	if code != 0 {
-		return fmt.Sprintf("UNREAD (git status exit %d)", code)
+// worktreeState formats worktree.Check: clean only when git answered every
+// question and no tracked path differs, none is marked skip-worktree or
+// assume-unchanged (which git status cannot see), and no untracked path exists
+// beyond the .gitignore files (an exclude file hides nothing); a dirty tree
+// names how many paths; a git failure is UNREAD. It says whether the tracked and
+// untracked sources equal HEAD, NOT that the DMG (in the gitignored dist/) was
+// built from them: that is dmgBuild's job.
+func worktreeState(r worktree.Report, err error) string {
+	if err != nil {
+		return fmt.Sprintf("UNREAD (%v)", err)
 	}
-	if strings.TrimSpace(out) == "" {
+	if r.Clean() {
 		return "clean"
 	}
-	paths := strings.Count(strings.TrimRight(out, "\n"), "\n") + 1
-	return fmt.Sprintf("DIRTY (%d paths differ from HEAD)", paths)
+	s := fmt.Sprintf("DIRTY (%d paths differ from HEAD", r.Changed)
+	if r.Hidden > 0 {
+		s += fmt.Sprintf(", %d tracked paths marked skip-worktree or assume-unchanged", r.Hidden)
+	}
+	if r.Untracked > 0 {
+		s += fmt.Sprintf(", %d untracked paths", r.Untracked)
+	}
+	return s + ")"
 }
 
 // dmgBuild reads dist/Claimward-Installer.dmg.head, written by `task
@@ -239,19 +250,24 @@ func TestClip(t *testing.T) {
 
 func TestWorktreeState(t *testing.T) {
 	for _, c := range []struct {
-		code int
-		out  string
+		r    worktree.Report
+		err  error
 		want string
 	}{
-		{0, "", "clean"},
-		{0, "\n", "clean"},
-		{0, " M a.go\n", "DIRTY (1 paths differ from HEAD)"},
-		{0, " M a.go\n?? b\n", "DIRTY (2 paths differ from HEAD)"},
-		{128, "", "UNREAD (git status exit 128)"},
-		{-2, " M a.go\n", "UNREAD (git status exit -2)"},
+		{worktree.Report{}, nil, "clean"},
+		{worktree.Report{Changed: 1}, nil, "DIRTY (1 paths differ from HEAD)"},
+		{worktree.Report{Changed: 2}, nil, "DIRTY (2 paths differ from HEAD)"},
+		{worktree.Report{Changed: 1}, errors.New("git status exited 128"), "UNREAD (git status exited 128)"},
+		{worktree.Report{}, errors.New("git ls-files: cannot run"), "UNREAD (git ls-files: cannot run)"},
+		// Invisible to git status, shown by ls-files -v.
+		{worktree.Report{Hidden: 1}, nil, "DIRTY (0 paths differ from HEAD, 1 tracked paths marked skip-worktree or assume-unchanged)"},
+		{worktree.Report{Changed: 1, Hidden: 2}, nil, "DIRTY (1 paths differ from HEAD, 2 tracked paths marked skip-worktree or assume-unchanged)"},
+		// Untracked, e.g. hidden only by .git/info/exclude.
+		{worktree.Report{Untracked: 1}, nil, "DIRTY (0 paths differ from HEAD, 1 untracked paths)"},
+		{worktree.Report{Changed: 1, Hidden: 1, Untracked: 3}, nil, "DIRTY (1 paths differ from HEAD, 1 tracked paths marked skip-worktree or assume-unchanged, 3 untracked paths)"},
 	} {
-		if got := worktreeState(c.code, c.out); got != c.want {
-			t.Errorf("worktreeState(%d, %q) = %q, want %q", c.code, c.out, got, c.want)
+		if got := worktreeState(c.r, c.err); got != c.want {
+			t.Errorf("worktreeState(%+v, %v) = %q, want %q", c.r, c.err, got, c.want)
 		}
 	}
 }

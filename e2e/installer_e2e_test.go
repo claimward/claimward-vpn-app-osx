@@ -22,6 +22,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/claimward/claimward-vpn-app-osx/internal/worktree"
 )
 
 // pinnedImage is the Tart image, by digest (never a moving tag).
@@ -84,11 +86,17 @@ func TestInstallerE2E(t *testing.T) {
 	}
 	pin := strings.TrimSpace(string(pinB))
 
-	head := host(t, root, time.Minute, nil, "git", "rev-parse", "HEAD")
+	// The same scrubbed git (no inherited GIT_* variables, no fsmonitor) as the
+	// worktree check, so the logged HEAD is the one of the directory under test.
+	gitHere := func(args ...string) (string, int, error) { return worktree.Run(root, args...) }
+	headOut, headCode, headErr := gitHere("rev-parse", "HEAD")
+	if headErr != nil || headCode != 0 {
+		r.fatalf("git rev-parse HEAD in %s: exit %d, %v", root, headCode, headErr)
+	}
 	tv := host(t, root, time.Minute, nil, "tart", "--version")
-	r.logf("git HEAD: %s", strings.TrimSpace(head.out))
-	wt := host(t, root, time.Minute, nil, "git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
-	r.logf("worktree: %s", worktreeState(wt.code, wt.out))
+	r.logf("git HEAD: %s", strings.TrimSpace(headOut))
+	wt, wtErr := worktree.Check(root, gitHere)
+	r.logf("worktree: %s", worktreeState(wt, wtErr))
 	r.logf("DMG source: %s", dmgFrom)
 	r.logf("tart: %s", strings.TrimSpace(tv.out))
 	r.logf("image: %s", pinnedImage)
@@ -96,7 +104,7 @@ func TestInstallerE2E(t *testing.T) {
 	r.logf("DMG: %s sha256=%s", dmg, hostSum)
 	if os.Getenv("E2E_DMG") == "" {
 		stamp, _ := os.ReadFile(defaultDMG + ".head")
-		msg, ok := dmgBuild(string(stamp), strings.TrimSpace(head.out), hostSum)
+		msg, ok := dmgBuild(string(stamp), strings.TrimSpace(headOut), hostSum)
 		r.logf("DMG build: %s", msg)
 		if !ok {
 			r.fatalf("the default DMG is not shown to be built from a clean HEAD: %s", msg)
