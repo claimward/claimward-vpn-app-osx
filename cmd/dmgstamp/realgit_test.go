@@ -114,6 +114,78 @@ func TestExcludeFileCannotHideAnUntrackedFile(t *testing.T) {
 	wantState(t, "dirty")
 }
 
+// An untracked .gitignore hides itself and its neighbours from git status and
+// from --exclude-per-directory, yet `go build ./...` compiles evil.go.
+func TestUntrackedGitignoreCannotHideFiles(t *testing.T) {
+	for name, rules := range map[string]string{
+		"star":         "*\n",
+		"names itself": ".gitignore\nevil.go\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := repo(t)
+			wantState(t, "clean")
+			pkg := filepath.Join(d, "pkg")
+			if err := os.Mkdir(pkg, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pkg, ".gitignore"), []byte(rules), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(pkg, "evil.go"), []byte("package pkg"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if st := git(t, d, "status", "--porcelain"); strings.TrimSpace(st) != "" {
+				t.Fatalf("git status shows %q: the premise of this test is gone", st)
+			}
+			wantState(t, "dirty")
+		})
+	}
+}
+
+// The build outputs are allowed; the same name deeper in the tree is not.
+func TestBuildOutputsAreAllowedElsewhereNot(t *testing.T) {
+	d := repo(t)
+	for _, p := range []string{"bin/app", "dist/Claimward.app/x", ".task/checksum/a"} {
+		if err := os.MkdirAll(filepath.Join(d, filepath.Dir(p)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, p), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantState(t, "clean")
+	if err := os.MkdirAll(filepath.Join(d, "src", "dist"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, "src", "dist", "a.go"), []byte("package x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	wantState(t, "dirty")
+}
+
+// core.worktree points git at another tree: `git -C d` is then not about d.
+func TestCoreWorktreeIsRefused(t *testing.T) {
+	d := repo(t)
+	other := t.TempDir()
+	git(t, d, "config", "core.worktree", other)
+	if got, err := state(execGit); err == nil {
+		t.Errorf("state = %q, nil; want an error (core.worktree)", got)
+	}
+}
+
+// From a subdirectory git lists only that directory: refused.
+func TestSubdirectoryIsRefused(t *testing.T) {
+	d := repo(t)
+	sub := filepath.Join(d, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(sub)
+	if got, err := state(execGit); err == nil {
+		t.Errorf("state = %q, nil; want an error (not the top of the worktree)", got)
+	}
+}
+
 // A sparse checkout leaves tracked files out of the worktree under
 // skip-worktree: the stamp is dirty.
 func TestSparseCheckoutIsDirty(t *testing.T) {

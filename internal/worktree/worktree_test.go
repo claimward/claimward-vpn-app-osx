@@ -3,10 +3,14 @@
 package worktree
 
 import (
+	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestEnv(t *testing.T) {
@@ -41,9 +45,16 @@ type answer struct {
 	err  error
 }
 
-// fake answers by the first argument and, for ls-files, by --others.
-func fake(status, ls, others answer) Runner {
+// fake answers by the first argument and, for ls-files, by --others. The
+// toplevel it reports is the directory of the test, unless top says otherwise.
+func fake(dir string, top *answer, status, ls, others answer) Runner {
 	return func(args ...string) (string, int, error) {
+		if args[0] == "rev-parse" {
+			if top != nil {
+				return top.out, top.code, top.err
+			}
+			return dir + "\n", 0, nil
+		}
 		a := status
 		if args[0] == "ls-files" {
 			a = ls
@@ -59,19 +70,22 @@ func fake(status, ls, others answer) Runner {
 
 func TestCheck(t *testing.T) {
 	none := answer{}
+	d := t.TempDir()
 	for name, tc := range map[string]struct {
 		run  Runner
 		want Report
 	}{
-		"clean":                    {fake(none, answer{out: "H a\x00H b\x00"}, none), Report{}},
-		"changed":                  {fake(answer{out: " M a\n D b\n"}, none, none), Report{Changed: 2}},
-		"untracked in status only": {fake(answer{out: "?? c\n"}, none, none), Report{}},
-		"hidden":                   {fake(none, answer{out: "H a\x00S b\x00h c\x00"}, none), Report{Hidden: 2}},
-		"untracked":                {fake(none, none, answer{out: "x.go\x00y.go\x00"}), Report{Untracked: 2}},
-		"blank line":               {fake(answer{out: " M a\n\n"}, none, none), Report{Changed: 1}},
+		"clean":      {fake(d, nil, none, answer{out: "H a\x00H b\x00"}, none), Report{}},
+		"changed":    {fake(d, nil, answer{out: " M a\n D b\n"}, none, none), Report{Changed: 2}},
+		"hidden":     {fake(d, nil, none, answer{out: "H a\x00S b\x00h c\x00"}, none), Report{Hidden: 2}},
+		"untracked":  {fake(d, nil, none, none, answer{out: "x.go\x00y.go\x00"}), Report{Untracked: 2}},
+		"blank line": {fake(d, nil, answer{out: " M a\n\n"}, none, none), Report{Changed: 1}},
+		// Build outputs are allowed, whatever is in them; a lookalike is not.
+		"build outputs": {fake(d, nil, none, none, answer{out: "bin/app\x00dist/x/y.dmg\x00.task/c/z\x00"}), Report{}},
+		"lookalikes":    {fake(d, nil, none, none, answer{out: "bin\x00dist.go\x00src/dist/x\x00.tasks/a\x00xbin/a\x00"}), Report{Untracked: 5}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			got, err := Check(tc.run)
+			got, err := Check(d, tc.run)
 			if err != nil || got != tc.want {
 				t.Errorf("Check = %+v, %v; want %+v", got, err, tc.want)
 			}
@@ -97,19 +111,85 @@ func TestCheckFailuresAreErrors(t *testing.T) {
 	ok := answer{}
 	bad := answer{code: 128}
 	boom := answer{err: errors.New("cannot run")}
+	d := t.TempDir()
 	for name, run := range map[string]Runner{
-		"status exit": fake(bad, ok, ok),
-		"status run":  fake(boom, ok, ok),
-		"ls exit":     fake(ok, bad, ok),
-		"ls run":      fake(ok, boom, ok),
-		"others exit": fake(ok, ok, bad),
-		"others run":  fake(ok, ok, boom),
+		"status exit": fake(d, nil, bad, ok, ok),
+		"status run":  fake(d, nil, boom, ok, ok),
+		"ls exit":     fake(d, nil, ok, bad, ok),
+		"ls run":      fake(d, nil, ok, boom, ok),
+		"others exit": fake(d, nil, ok, ok, bad),
+		"others run":  fake(d, nil, ok, ok, boom),
+		"top exit":    fake(d, &bad, ok, ok, ok),
+		"top run":     fake(d, &boom, ok, ok, ok),
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Check(run); err == nil {
+			if _, err := Check(d, run); err == nil {
 				t.Error("no error")
 			}
 		})
+	}
+}
+
+// A git whose toplevel is not the directory asked about (core.worktree, or a
+// subdirectory) answers about something else: an error, never a report.
+func TestCheckRefusesAnotherToplevel(t *testing.T) {
+	d := t.TempDir()
+	other := t.TempDir()
+	sub := filepath.Join(d, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, tc := range map[string]struct{ dir, top string }{
+		"another tree":   {d, other},
+		"a subdirectory": {sub, d},
+		"the parent":     {d, filepath.Dir(d)},
+		"toplevel gone":  {d, filepath.Join(d, "missing")},
+		"dir gone":       {filepath.Join(d, "missing"), d},
+		"empty toplevel": {d, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			top := answer{out: tc.top + "\n"}
+			if _, err := Check(tc.dir, fake(tc.dir, &top, answer{}, answer{}, answer{})); err == nil {
+				t.Error("no error")
+			}
+		})
+	}
+}
+
+// The same directory through a symlink is the same worktree.
+func TestCheckResolvesSymlinks(t *testing.T) {
+	d := t.TempDir()
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(d, link); err != nil {
+		t.Fatal(err)
+	}
+	top := answer{out: d + "\n"}
+	if _, err := Check(link, fake(link, &top, answer{}, answer{}, answer{})); err != nil {
+		t.Errorf("Check through a symlink: %v", err)
+	}
+	top = answer{out: link + "\n"}
+	if _, err := Check(d, fake(d, &top, answer{}, answer{}, answer{})); err != nil {
+		t.Errorf("Check with a symlinked toplevel: %v", err)
+	}
+}
+
+func TestRunTimesOut(t *testing.T) {
+	old := Timeout
+	defer func() { Timeout = old }()
+	Timeout = time.Nanosecond
+	out, code, err := Run(t.TempDir(), "--version")
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) || out != "" || code != 0 {
+		t.Errorf("Run = %q, %d, %v; want a deadline error", out, code, err)
+	}
+}
+
+func TestRunReturnsExitCodeAndOutput(t *testing.T) {
+	out, code, err := Run(t.TempDir(), "--version")
+	if err != nil || code != 0 || !strings.HasPrefix(out, "git version") {
+		t.Errorf("Run --version = %q, %d, %v", out, code, err)
+	}
+	if _, code, err := Run(t.TempDir(), "no-such-subcommand"); err != nil || code == 0 {
+		t.Errorf("Run of a bad subcommand: code %d, err %v; want a non-zero code and no error", code, err)
 	}
 }
 

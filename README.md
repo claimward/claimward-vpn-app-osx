@@ -251,8 +251,10 @@ overrode the default DMG, and whether the default DMG matches the stamp that
 git reported a clean worktree when the stamp was written, and the SHA-256 of the
 DMG). A missing, old, foreign, dirty or digest-mismatched stamp stops the run, as
 does a failing `git status` at build. "Clean" is sampled once, at the end of the
-build, and files hidden by a `.gitignore` (such as a gitignored `dist/`) are not
-covered; files hidden only by `.git/info/exclude` or `core.excludesFile` are. A
+build. Untracked files are listed with no exclusion source (a `.gitignore`,
+`.git/info/exclude` and `core.excludesFile` hide nothing), and any outside `bin/`,
+`dist/` and `.task/` counts as dirty; the directory must be the top of its git
+worktree (`core.worktree` or a subdirectory is refused). A
 tracked file marked `git update-index --skip-worktree` or `--assume-unchanged` is
 invisible to `git status`, so the stamp (and the log's `worktree:` line) reads `git
 ls-files -v` too and counts any such file as dirty; a sparse checkout therefore

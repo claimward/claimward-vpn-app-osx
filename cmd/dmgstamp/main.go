@@ -9,8 +9,11 @@
 //
 // A git that fails is an error and no stamp is written: a failed `git status`
 // is never read as a clean worktree. "clean" is sampled when the stamp is
-// written; files hidden by a .gitignore (a gitignored dist/) are not covered,
-// but files hidden only by .git/info/exclude or core.excludesFile are. A tracked
+// written. Untracked files are listed with no exclusion source at all (no
+// .gitignore, .git/info/exclude or core.excludesFile), so none can hide itself or
+// a neighbour: any untracked file outside bin/, dist/ and .task/ makes the stamp
+// "dirty". The working directory must be the top of its git worktree
+// (rev-parse --show-toplevel), so core.worktree or a subdirectory is refused. A tracked
 // file marked `--skip-worktree` or `--assume-unchanged` (so also a sparse
 // checkout) is invisible to `git status`, so it is read from `git ls-files -v`
 // and the stamp is "dirty". git runs without fsmonitor or untracked cache, with
@@ -82,7 +85,11 @@ func newRootCmd(git gitRun) *cobra.Command {
 // no tracked file is marked skip-worktree or assume-unchanged, which git status
 // does not report; any such file makes it "dirty".
 func state(git gitRun) (string, error) {
-	r, err := worktree.Check(worktree.Runner(git))
+	wd, err := getwd()
+	if err != nil {
+		return "", err
+	}
+	r, err := worktree.Check(wd, worktree.Runner(git))
 	if err != nil {
 		return "", err
 	}

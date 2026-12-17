@@ -34,6 +34,10 @@ func fakeGitAll(statusOut string, statusCode int, statusErr error, lsOut string,
 	return func(args ...string) (string, int, error) {
 		switch args[0] {
 		case "rev-parse":
+			if args[1] == "--show-toplevel" {
+				wd, _ := os.Getwd()
+				return wd + "\n", 0, nil
+			}
 			return head + "\n", 0, nil
 		case "ls-files":
 			for _, a := range args {
