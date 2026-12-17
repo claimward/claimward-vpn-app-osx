@@ -6,9 +6,18 @@ a menu-bar status item — drawn by [go-widgets](https://github.com/go-widgets),
 the system's own text fields and pop-up buttons embedded in it. There is no webview,
 no local web server and no JavaScript.
 
-A signed DMG of each tagged version is attached to its
-[release](https://github.com/claimward/claimward-vpn-app-osx/releases) (`Claimward.dmg`, from
-v0.1.0); it still needs the helper installed, see below.
+Each tagged version has two DMGs on its
+[release](https://github.com/claimward/claimward-vpn-app-osx/releases). Neither is
+signed with a Developer ID or notarized (internal use), so macOS asks you to
+allow the first launch (see [Graphical installer](#graphical-installer-dmg-internal-use)):
+
+- **`Claimward-Installer.dmg`** (from v0.13.0): the graphical installer. It places
+  `Claimward.app` and installs the privileged helper after you approve it as an
+  administrator. This is the one to download. Uninstall with the same installer
+  (**Uninstall from this destination**), or the helper alone with
+  `sudo ./scripts/uninstall-helper.sh`.
+- **`Claimward.dmg`**: the app alone, from v0.1.0; it still needs the helper
+  installed by hand, see below.
 
 ## How it's put together
 
@@ -172,7 +181,10 @@ The build is **ad-hoc signed only** (no Developer ID, no notarisation), so
 Gatekeeper blocks the first launch. The one documented path for a quarantined
 DMG is: open the DMG, right-click `Claimward Installer` and choose **Open**
 (or try to open it once and use System Settings > Privacy & Security > **Open
-Anyway**). Do not disable Gatekeeper.
+Anyway**). Do not disable Gatekeeper. Apple's guide ("Open a Mac app from an
+unknown developer", support.apple.com) gives the same path: System Settings >
+Privacy & Security > Security > **Open Anyway** (available for about an hour after
+the first attempt to open the app), then your login password.
 
 The window follows the system Installer: a picture and the list of steps on
 the left (the current one marked), the step on the right, **Go Back** and
