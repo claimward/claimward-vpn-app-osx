@@ -112,19 +112,22 @@ func TestCheckFailuresAreErrors(t *testing.T) {
 	bad := answer{code: 128}
 	boom := answer{err: errors.New("cannot run")}
 	d := t.TempDir()
-	for name, run := range map[string]Runner{
-		"status exit": fake(d, nil, bad, ok, ok),
-		"status run":  fake(d, nil, boom, ok, ok),
-		"ls exit":     fake(d, nil, ok, bad, ok),
-		"ls run":      fake(d, nil, ok, boom, ok),
-		"others exit": fake(d, nil, ok, ok, bad),
-		"others run":  fake(d, nil, ok, ok, boom),
-		"top exit":    fake(d, &bad, ok, ok, ok),
-		"top run":     fake(d, &boom, ok, ok, ok),
+	for name, tc := range map[string]struct {
+		run  Runner
+		want string
+	}{
+		"status exit": {fake(d, nil, bad, ok, ok), "git status exited 128"},
+		"status run":  {fake(d, nil, boom, ok, ok), "git status: cannot run"},
+		"ls exit":     {fake(d, nil, ok, bad, ok), "git ls-files -v exited 128"},
+		"ls run":      {fake(d, nil, ok, boom, ok), "git ls-files -v: cannot run"},
+		"others exit": {fake(d, nil, ok, ok, bad), "git ls-files --others exited 128"},
+		"others run":  {fake(d, nil, ok, ok, boom), "git ls-files --others: cannot run"},
+		"top exit":    {fake(d, &bad, ok, ok, ok), "git rev-parse --show-toplevel exited 128"},
+		"top run":     {fake(d, &boom, ok, ok, ok), "git rev-parse --show-toplevel: cannot run"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if _, err := Check(d, run); err == nil {
-				t.Error("no error")
+			if _, err := Check(d, tc.run); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v; want one containing %q", err, tc.want)
 			}
 		})
 	}
@@ -139,20 +142,62 @@ func TestCheckRefusesAnotherToplevel(t *testing.T) {
 	if err := os.Mkdir(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for name, tc := range map[string]struct{ dir, top string }{
-		"another tree":   {d, other},
-		"a subdirectory": {sub, d},
-		"the parent":     {d, filepath.Dir(d)},
-		"toplevel gone":  {d, filepath.Join(d, "missing")},
-		"dir gone":       {filepath.Join(d, "missing"), d},
-		"empty toplevel": {d, ""},
+	for name, tc := range map[string]struct{ dir, top, want string }{
+		"another tree":   {d, other, "is not the top of its git worktree"},
+		"a subdirectory": {sub, d, "is not the top of its git worktree"},
+		"the parent":     {d, filepath.Dir(d), "is not the top of its git worktree"},
+		"toplevel gone":  {d, filepath.Join(d, "missing"), "git toplevel"},
+		"dir gone":       {filepath.Join(d, "missing"), d, "git toplevel"},
+		"empty toplevel": {d, "", "is not the top of its git worktree"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			top := answer{out: tc.top + "\n"}
-			if _, err := Check(tc.dir, fake(tc.dir, &top, answer{}, answer{}, answer{})); err == nil {
-				t.Error("no error")
+			_, err := Check(tc.dir, fake(tc.dir, &top, answer{}, answer{}, answer{}))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v; want one containing %q", err, tc.want)
 			}
 		})
+	}
+}
+
+func TestSameDir(t *testing.T) {
+	d := t.TempDir()
+	gone := filepath.Join(d, "missing")
+	if same, err := SameDir(d, d); !same || err != nil {
+		t.Errorf("SameDir(d, d) = %v, %v", same, err)
+	}
+	if same, err := SameDir(d, t.TempDir()); same || err != nil {
+		t.Errorf("SameDir(d, other) = %v, %v", same, err)
+	}
+	for name, p := range map[string][2]string{
+		"first gone":  {gone, d},
+		"second gone": {d, gone},
+		"both gone":   {gone, gone},
+	} {
+		if same, err := SameDir(p[0], p[1]); same || err == nil {
+			t.Errorf("%s: SameDir = %v, %v; want an error", name, same, err)
+		}
+	}
+}
+
+// A git that runs past Timeout is killed and reported, never read as an answer.
+func TestRunKillsASlowGit(t *testing.T) {
+	bin := t.TempDir()
+	script := "#!/bin/sh\nexec sleep 30\n"
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	old := Timeout
+	defer func() { Timeout = old }()
+	Timeout = 200 * time.Millisecond
+	start := time.Now()
+	out, code, err := Run(t.TempDir(), "status")
+	if !errors.Is(err, context.DeadlineExceeded) || out != "" || code != 0 {
+		t.Errorf("Run = %q, %d, %v; want a deadline error", out, code, err)
+	}
+	if time.Since(start) > 10*time.Second {
+		t.Errorf("Run took %v; the slow git was not killed", time.Since(start))
 	}
 }
 
