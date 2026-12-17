@@ -6,16 +6,20 @@ a menu-bar status item — drawn by [go-widgets](https://github.com/go-widgets),
 the system's own text fields and pop-up buttons embedded in it. There is no webview,
 no local web server and no JavaScript.
 
-Each tagged version has two DMGs on its
-[release](https://github.com/claimward/claimward-vpn-app-osx/releases). Neither is
-signed with a Developer ID or notarized (internal use), so macOS asks you to
-allow the first launch (see [Graphical installer](#graphical-installer-dmg-internal-use)):
+The CI release workflow attaches `Claimward.dmg` to each tagged version's
+[release](https://github.com/claimward/claimward-vpn-app-osx/releases). The graphical
+installer, `Claimward-Installer.dmg`, is not built by CI yet: it was uploaded by
+hand to v0.13.0 and v0.13.1. Neither DMG is signed with a Developer ID or
+notarized (internal use), so macOS asks you to allow the first launch (see
+[Graphical installer](#graphical-installer-dmg-internal-use)):
 
-- **`Claimward-Installer.dmg`** (from v0.13.0): the graphical installer. It places
-  `Claimward.app` and installs the privileged helper after you approve it as an
-  administrator. This is the one to download. Uninstall with the same installer
-  (**Uninstall from this destination**), or the helper alone with
-  `sudo ./scripts/uninstall-helper.sh`.
+- **`Claimward-Installer.dmg`**
+  ([v0.13.1](https://github.com/claimward/claimward-vpn-app-osx/releases/download/v0.13.1/Claimward-Installer.dmg),
+  SHA-256 `c516211e4aacf4ba5c5853aa4e5c725765cc3d3e86a036b439089fc7deb4a7d0`):
+  the graphical installer. It places `Claimward.app` and installs the privileged
+  helper after you approve it as an administrator. Uninstall with the same
+  installer (**Uninstall from this destination**), or the helper alone with
+  `sudo ./scripts/uninstall-helper.sh` (what stays behind is listed below).
 - **`Claimward.dmg`**: the app alone, from v0.1.0; it still needs the helper
   installed by hand, see below.
 
@@ -175,16 +179,26 @@ helper configuration is preserved on upgrade). The task builds the installer
 **pinned**: it hashes the signed helper of `dist/Claimward.app` and links the
 SHA-256 into the installer (`go build -ldflags -X`, see `cmd/pinldflags`), with
 that of the `helper.json` it writes. A plain `task build:installer` has no
-digest and installs nothing.
+digest and installs nothing. The `helper.json` pin is active only when the
+build sets `SERVERS=`; the app bundle itself is not pinned, only the helper.
 
 The build is **ad-hoc signed only** (no Developer ID, no notarisation), so
-Gatekeeper blocks the first launch. The one documented path for a quarantined
-DMG is: open the DMG, right-click `Claimward Installer` and choose **Open**
-(or try to open it once and use System Settings > Privacy & Security > **Open
-Anyway**). Do not disable Gatekeeper. Apple's guide ("Open a Mac app from an
-unknown developer", support.apple.com) gives the same path: System Settings >
-Privacy & Security > Security > **Open Anyway** (available for about an hour after
-the first attempt to open the app), then your login password.
+Gatekeeper blocks the first launch. **Before opening it, verify the download**:
+
+```sh
+shasum -a 256 ~/Downloads/Claimward-Installer.dmg
+```
+
+The digest must equal the one shown for the asset on the GitHub release page
+(GitHub displays an asset's SHA-256) and, for v0.13.1,
+`c516211e4aacf4ba5c5853aa4e5c725765cc3d3e86a036b439089fc7deb4a7d0`. Only when it
+matches, follow Apple's guide ("Open a Mac app from an unknown developer",
+support.apple.com): try to open `Claimward Installer` once, then System Settings
+\> Privacy & Security > Security > **Open Anyway** (available for about an hour
+after the attempt), then your login password. Apple describes this as a last
+resort; never use it for a file whose digest did not match. Do not disable
+Gatekeeper. The pin below does not authenticate the download: it protects the
+helper against a swap inside the bundle, not the DMG itself.
 
 The window follows the system Installer: a picture and the list of steps on
 the left (the current one marked), the step on the right, **Go Back** and
@@ -193,7 +207,11 @@ Install and Summary.
 
 **Destination** chooses where `Claimward.app` goes: `/Applications` (default,
 all users), `~/Applications`, or any other folder whose full path you type. The
-volume and its free space are shown. **Install** then asks for administrator
+volume and its free space are shown. For `/Applications`, the privileged step
+copies the app and the helper. For any other folder the app is copied first, as
+you, and only then does **Install** ask for administrator approval for the
+helper: if you cancel the dialog, or the helper is refused, the app stays in
+that folder and the helper is not installed. **Install** asks for administrator
 rights (system dialog, Touch ID or password), writes the `com.claimward.helper`
 LaunchDaemon and starts it. Success is reported only once the helper answers on
 `/var/db/claimward-helper/helper.sock`. Re-running upgrades in place; **Uninstall
@@ -235,7 +253,8 @@ every file through an open descriptor (no link followed, regular files only,
 sizes and counts bounded while copying), then hashes **that copy**, compares it
 with the pin in constant time and installs from that copy only. A mismatch (the
 helper, or `helper.json`, or a `helper.json` that is missing or that the build
-did not ship) is refused with a clear error and nothing is left behind. A swap
+did not ship) is refused with a clear error and the helper is not installed (for a
+folder other than `/Applications` the app was already copied there). A swap
 of the source after it was copied has no effect: the bytes that were hashed are
 the bytes that are installed. The private copy of the app is then renamed into
 `/Applications`; if that rename must cross volumes, the new app is copied
@@ -277,9 +296,15 @@ beside it. This works: the installer asks the system which path that volume was
 mounted from (`statfs`, `f_mntfromname`) and looks for `Claimward.app` beside
 the original bundle. That lookup has **not been verified on a real translocated
 launch** (only on a VM-less test with a stand-in); if it does not answer, the
-installer says so and asks you to right-click > Open the installer from the
-mounted DMG. Copying `Claimward.app` to the chosen folder also works from a
+installer says so and asks you to open the installer from the mounted DMG
+(the installer's own message still says "right-click > Open"; on current macOS
+use **Open Anyway** as described above). Copying `Claimward.app` to the chosen folder also works from a
 translocated source.
+
+**Uninstall leaves two things behind**: the approved-servers file
+`/Library/Application Support/Claimward/helper.json` and the log
+`/var/log/claimward-helper.log`. Remove them with `sudo rm` if you want them
+gone (the next install keeps an existing `helper.json`).
 
 **Uninstall** removes the helper, the daemon, the socket and its directory
 `/var/db/claimward-helper` (with a plain `rmdir`: a directory that is not empty,
