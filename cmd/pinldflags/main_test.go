@@ -83,6 +83,35 @@ func TestWritesTheCanonicalConfigAndPinsIt(t *testing.T) {
 	}
 }
 
+// --config-out as a symlink is refused, and neither the link nor its target
+// changes; no pin is printed for a config that was not written.
+func TestConfigOutSymlinkIsRefused(t *testing.T) {
+	h := write(t, "claimward-helper", "h")
+	in := write(t, "in.json", `{ "servers": [ "https://vpn.example.org" ] }`)
+	d := t.TempDir()
+	target := filepath.Join(d, "target")
+	link := filepath.Join(d, "helper.json")
+	if err := os.WriteFile(target, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("no symlinks here: %v", err)
+	}
+	out, _, err := execute("--helper", h, "--servers", in, "--config-out", link)
+	if err == nil || !strings.Contains(err.Error(), "is a symlink") {
+		t.Fatalf("err = %v; want a symlink refusal", err)
+	}
+	if out != "" {
+		t.Errorf("printed %q for a refused write", out)
+	}
+	if b, _ := os.ReadFile(target); string(b) != "precious" {
+		t.Errorf("the target was written through: %q", b)
+	}
+	if got, err := os.Readlink(link); err != nil || got != target {
+		t.Errorf("the link was replaced: %q, %v", got, err)
+	}
+}
+
 func TestRefusals(t *testing.T) {
 	h := write(t, "claimward-helper", "h")
 	bad := write(t, "bad.json", `{"servers":["http://cleartext"]}`)

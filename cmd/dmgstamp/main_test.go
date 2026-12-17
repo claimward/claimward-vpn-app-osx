@@ -24,13 +24,23 @@ func fakeGit(statusOut string, statusCode int, statusErr error) gitRun {
 	return fakeGitLs(statusOut, statusCode, statusErr, cachedOnly, 0, nil)
 }
 
-// fakeGitLs also answers ls-files -v -z.
+// fakeGitLs also answers ls-files -v -z (and --others with nothing).
 func fakeGitLs(statusOut string, statusCode int, statusErr error, lsOut string, lsCode int, lsErr error) gitRun {
+	return fakeGitAll(statusOut, statusCode, statusErr, lsOut, lsCode, lsErr, "", 0, nil)
+}
+
+// fakeGitAll also answers ls-files --others -z.
+func fakeGitAll(statusOut string, statusCode int, statusErr error, lsOut string, lsCode int, lsErr error, othersOut string, othersCode int, othersErr error) gitRun {
 	return func(args ...string) (string, int, error) {
 		switch args[0] {
 		case "rev-parse":
 			return head + "\n", 0, nil
 		case "ls-files":
+			for _, a := range args {
+				if a == "--others" {
+					return othersOut, othersCode, othersErr
+				}
+			}
 			return lsOut, lsCode, lsErr
 		}
 		return statusOut, statusCode, statusErr
@@ -65,6 +75,9 @@ func TestStamp(t *testing.T) {
 		// --assume-unchanged; only ls-files -v shows it.
 		"skip-worktree":    {fakeGitLs("", 0, nil, "H a.go\x00S b.go\x00", 0, nil), head + " dirty " + digest(dmg) + "\n"},
 		"assume-unchanged": {fakeGitLs("", 0, nil, "h a.go\x00H b.go\x00", 0, nil), head + " dirty " + digest(dmg) + "\n"},
+		// an untracked file hidden only by an exclude file is not in the
+		// status, but is in the --others listing.
+		"untracked": {fakeGitAll("", 0, nil, cachedOnly, 0, nil, "x.go\x00", 0, nil), head + " dirty " + digest(dmg) + "\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := stamp(dmg, tc.git)
@@ -85,6 +98,8 @@ func TestFailingGitIsNeverClean(t *testing.T) {
 		"ls-files exit 128":   fakeGitLs("", 0, nil, "", 128, nil),
 		"ls-files exit 1":     fakeGitLs("", 0, nil, "", 1, nil),
 		"ls-files cannot run": fakeGitLs("", 0, nil, "", 0, errors.New("not found")),
+		"others exit 128":     fakeGitAll("", 0, nil, cachedOnly, 0, nil, "", 128, nil),
+		"others cannot run":   fakeGitAll("", 0, nil, cachedOnly, 0, nil, "", 0, errors.New("not found")),
 	} {
 		t.Run(name, func(t *testing.T) {
 			got, err := stamp([]byte("x"), git)
@@ -270,6 +285,17 @@ func TestExecGit(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	if _, _, err := execGit("status"); err == nil {
 		t.Error("a git that cannot run was not an error")
+	}
+}
+
+// A working directory that cannot be read is an error: git must never be run
+// in an unknown place.
+func TestExecGitNeedsAWorkingDirectory(t *testing.T) {
+	old := getwd
+	defer func() { getwd = old }()
+	getwd = func() (string, error) { return "", errors.New("no cwd") }
+	if out, code, err := execGit("rev-parse", "HEAD"); err == nil || out != "" || code != 0 {
+		t.Errorf("execGit = %q, %d, %v; want an error", out, code, err)
 	}
 }
 

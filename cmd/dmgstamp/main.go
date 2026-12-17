@@ -9,9 +9,12 @@
 //
 // A git that fails is an error and no stamp is written: a failed `git status`
 // is never read as a clean worktree. "clean" is sampled when the stamp is
-// written; ignored files (go.work, a gitignored dist/) are not covered. A
-// tracked file marked `--skip-worktree` or `--assume-unchanged` is invisible to
-// `git status`, so it is read from `git ls-files -v` and the stamp is "dirty".
+// written; files hidden by a .gitignore (a gitignored dist/) are not covered,
+// but files hidden only by .git/info/exclude or core.excludesFile are. A tracked
+// file marked `--skip-worktree` or `--assume-unchanged` (so also a sparse
+// checkout) is invisible to `git status`, so it is read from `git ls-files -v`
+// and the stamp is "dirty". git runs without fsmonitor or untracked cache, with
+// the GIT_ environment scrubbed, in the working directory (see internal/worktree).
 // --out is refused when it is a symlink, and the stamp is written to a temporary
 // file renamed into place, so nothing is ever written through a link.
 package main
@@ -22,28 +25,30 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"strings"
 
+	"github.com/claimward/claimward-vpn-app-osx/internal/safewrite"
 	"github.com/claimward/claimward-vpn-app-osx/internal/worktree"
 	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
-var osExit = os.Exit
+var (
+	osExit = os.Exit
+	getwd  = os.Getwd
+)
 
 // gitRun runs git with args and returns its output and exit code; err is set
 // when git could not be run at all.
 type gitRun func(args ...string) (out string, code int, err error)
 
+// execGit runs git in the working directory of the process, with no fsmonitor
+// and none of the GIT_ variables that point git elsewhere (see worktree.Run).
 func execGit(args ...string) (string, int, error) {
-	c := exec.Command("git", args...)
-	b, err := c.Output()
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		return string(b), ee.ExitCode(), nil
+	wd, err := getwd()
+	if err != nil {
+		return "", 0, err
 	}
-	return string(b), 0, err
+	return worktree.Run(wd, args...)
 }
 
 func main() {
@@ -77,21 +82,11 @@ func newRootCmd(git gitRun) *cobra.Command {
 // no tracked file is marked skip-worktree or assume-unchanged, which git status
 // does not report; any such file makes it "dirty".
 func state(git gitRun) (string, error) {
-	out, code, err := git("status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+	r, err := worktree.Check(worktree.Runner(git))
 	if err != nil {
-		return "", fmt.Errorf("git status: %w", err)
+		return "", err
 	}
-	if code != 0 {
-		return "", fmt.Errorf("git status exited %d", code)
-	}
-	ls, code, err := git(worktree.LsFilesArgs...)
-	if err != nil {
-		return "", fmt.Errorf("git ls-files: %w", err)
-	}
-	if code != 0 {
-		return "", fmt.Errorf("git ls-files exited %d", code)
-	}
-	if strings.TrimSpace(out) == "" && len(worktree.Hidden(ls)) == 0 {
+	if r.Clean() {
 		return "clean", nil
 	}
 	return "dirty", nil
@@ -126,37 +121,5 @@ func run(dmg, out string, git gitRun) error {
 	if err != nil {
 		return err
 	}
-	return writeStamp(out, s)
-}
-
-// writeStamp refuses a symlink at path, then renames a temporary file of the
-// same directory onto it: the rename replaces a directory entry and never
-// follows one, so even a link planted after the check is not written through.
-func writeStamp(path, s string) error {
-	fi, err := os.Lstat(path)
-	switch {
-	case err == nil && fi.Mode()&os.ModeSymlink != 0:
-		return fmt.Errorf("%s is a symlink: refusing to write through it", path)
-	case err != nil && !errors.Is(err, os.ErrNotExist):
-		return err
-	}
-	f, err := os.CreateTemp(filepath.Dir(path), ".dmgstamp-*")
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	_, err = f.WriteString(s)
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil {
-		err = os.Chmod(tmp, 0o644)
-	}
-	if err == nil {
-		err = os.Rename(tmp, path)
-	}
-	if err != nil {
-		os.Remove(tmp)
-	}
-	return err
+	return safewrite.File(out, []byte(s), 0o644)
 }

@@ -18,6 +18,7 @@ import (
 	"os"
 
 	"github.com/claimward/claimward-vpn-app-osx/internal/installer"
+	"github.com/claimward/claimward-vpn-app-osx/internal/safewrite"
 	"github.com/go-hamadryad/hamadryad/cobra"
 )
 
@@ -82,7 +83,7 @@ func run(stdout io.Writer, helper, servers, out string) error {
 		// The file that ships is the canonical one, and its digest is of the
 		// bytes written.
 		cfg := installer.ConfigFile(list)
-		if err := os.WriteFile(out, cfg, 0o644); err != nil {
+		if err := safewrite.File(out, cfg, 0o644); err != nil {
 			return err
 		}
 		flags += fmt.Sprintf(" -X %s.pinnedConfig=%s", pkg, sum(cfg))

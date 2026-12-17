@@ -251,10 +251,14 @@ overrode the default DMG, and whether the default DMG matches the stamp that
 git reported a clean worktree when the stamp was written, and the SHA-256 of the
 DMG). A missing, old, foreign, dirty or digest-mismatched stamp stops the run, as
 does a failing `git status` at build. "Clean" is sampled once, at the end of the
-build, and ignored files (such as `go.work`) are not covered. A tracked file marked
-`git update-index --skip-worktree` or `--assume-unchanged` is invisible to `git
-status`, so the stamp (and the log's `worktree:` line) reads `git ls-files -v` too
-and counts any such file as dirty. `dmgstamp` refuses a symlink as `--out`.
+build, and files hidden by a `.gitignore` (such as a gitignored `dist/`) are not
+covered; files hidden only by `.git/info/exclude` or `core.excludesFile` are. A
+tracked file marked `git update-index --skip-worktree` or `--assume-unchanged` is
+invisible to `git status`, so the stamp (and the log's `worktree:` line) reads `git
+ls-files -v` too and counts any such file as dirty; a sparse checkout therefore
+stamps dirty. git runs without `core.fsmonitor` or the untracked cache and with the
+`GIT_*` environment scrubbed. `dmgstamp` and `pinldflags` refuse a symlink as
+`--out` / `--config-out`.
 
 **Residual risk.** Without a code signature there is nothing to check the
 installer itself against: an installer executable (or DMG) swapped **before** it
