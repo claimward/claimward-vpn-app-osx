@@ -41,31 +41,62 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s -k "$KCPASS" build.keychain
           rm -f /tmp/cert.p12
 
-      - name: Build DMG
+      - name: Build DMGs
         run: |
           # Use the Developer ID identity when provided, else ad-hoc.
           [ -n "$MACOS_SIGN_IDENTITY" ] && export CLAIMWARD_SIGN_ID="$MACOS_SIGN_IDENTITY"
-          pkgx +go.dev task dmg
+          # One invocation: both DMGs share a single `bundle`, so the helper the
+          # installer is pinned to is the helper inside Claimward.dmg. dmg:installer
+          # also writes dist/Claimward-Installer.dmg.head (dmgstamp).
+          pkgx +go.dev task dmg dmg:installer
 
       - name: Notarize and staple
         if: env.AC_APPLE_ID != '' && env.MACOS_SIGN_IDENTITY != ''
         run: |
-          xcrun notarytool submit dist/Claimward.dmg \
-            --apple-id "$AC_APPLE_ID" --team-id "$AC_TEAM_ID" --password "$AC_PASSWORD" \
-            --wait
-          xcrun stapler staple dist/Claimward.dmg
-          xcrun stapler validate dist/Claimward.dmg
+          for dmg in dist/Claimward.dmg dist/Claimward-Installer.dmg; do
+            xcrun notarytool submit "$dmg" \
+              --apple-id "$AC_APPLE_ID" --team-id "$AC_TEAM_ID" --password "$AC_PASSWORD" \
+              --wait
+            xcrun stapler staple "$dmg"
+            xcrun stapler validate "$dmg"
+          done
+          # Stapling rewrites the installer DMG, so the stamp's digest is of the
+          # old bytes: stamp it again (stampcheck below refuses a stale one).
+          pkgx +go.dev go run ./cmd/dmgstamp --dmg dist/Claimward-Installer.dmg --out dist/Claimward-Installer.dmg.head
+
+      # The installer DMG is attached only if its stamp names this commit, says
+      # "clean" and carries the digest of the bytes being attached.
+      - name: Verify the installer DMG stamp
+        run: |
+          pkgx +go.dev go run ./cmd/stampcheck \
+            --dmg dist/Claimward-Installer.dmg \
+            --stamp dist/Claimward-Installer.dmg.head \
+            --head "$GITHUB_SHA"
+          cd dist && shasum -a 256 Claimward-Installer.dmg > Claimward-Installer.dmg.sha256
+          cat Claimward-Installer.dmg.head Claimward-Installer.dmg.sha256
 
       - uses: actions/upload-artifact@v7
         with:
           name: Claimward-dmg
           path: dist/Claimward.dmg
 
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Claimward-Installer-dmg
+          path: |
+            dist/Claimward-Installer.dmg
+            dist/Claimward-Installer.dmg.sha256
+            dist/Claimward-Installer.dmg.head
+
       - name: Attach to release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v3
         with:
-          files: dist/Claimward.dmg
+          files: |
+            dist/Claimward.dmg
+            dist/Claimward-Installer.dmg
+            dist/Claimward-Installer.dmg.sha256
+            dist/Claimward-Installer.dmg.head
 
   # End-to-end deploy test in a Tart macOS VM. GitHub-hosted macOS runners do NOT
   # support nested virtualization, so this needs a self-hosted Apple Silicon
