@@ -71,7 +71,7 @@ jobs:
           pkgx +go.dev go run ./cmd/stampcheck \
             --dmg dist/Claimward-Installer.dmg \
             --stamp dist/Claimward-Installer.dmg.head \
-            --head "$(git rev-parse HEAD)"
+            --head "$GITHUB_SHA"
           cd dist && shasum -a 256 Claimward-Installer.dmg > Claimward-Installer.dmg.sha256
           cat Claimward-Installer.dmg.head Claimward-Installer.dmg.sha256
 
