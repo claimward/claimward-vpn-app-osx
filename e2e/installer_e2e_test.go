@@ -22,6 +22,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/claimward/claimward-vpn-app-osx/internal/worktree"
 )
 
 // pinnedImage is the Tart image, by digest (never a moving tag).
@@ -88,7 +90,8 @@ func TestInstallerE2E(t *testing.T) {
 	tv := host(t, root, time.Minute, nil, "tart", "--version")
 	r.logf("git HEAD: %s", strings.TrimSpace(head.out))
 	wt := host(t, root, time.Minute, nil, "git", "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
-	r.logf("worktree: %s", worktreeState(wt.code, wt.out))
+	ls := host(t, root, time.Minute, nil, "git", worktree.LsFilesArgs...)
+	r.logf("worktree: %s", worktreeState(wt.code, wt.out, ls.code, ls.out))
 	r.logf("DMG source: %s", dmgFrom)
 	r.logf("tart: %s", strings.TrimSpace(tv.out))
 	r.logf("image: %s", pinnedImage)

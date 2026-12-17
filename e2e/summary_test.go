@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/claimward/claimward-vpn-app-osx/internal/worktree"
 )
 
 // groups are the check families the e2e test must run; one that left no
@@ -85,15 +87,28 @@ func testPresence(code int) presence {
 
 // worktreeState reads `git status --porcelain --untracked-files=all
 // --ignore-submodules=none`: clean only when git answered (exit 0) with no
-// output; a dirty tree names how many paths; a git failure is UNREAD. It says
-// whether the tracked and untracked sources equal HEAD, NOT that the DMG (in the
-// gitignored dist/) was built from them: that is dmgBuild's job.
-func worktreeState(code int, out string) string {
+// output and `git ls-files -v -z` (lsCode, lsOut) shows no tracked file marked
+// skip-worktree or assume-unchanged, which git status cannot see; a dirty tree
+// names how many paths; a git failure is UNREAD. It says whether the tracked and
+// untracked sources equal HEAD, NOT that the DMG (in the gitignored dist/) was
+// built from them: that is dmgBuild's job.
+func worktreeState(code int, out string, lsCode int, lsOut string) string {
 	if code != 0 {
 		return fmt.Sprintf("UNREAD (git status exit %d)", code)
 	}
-	if strings.TrimSpace(out) == "" {
+	if lsCode != 0 {
+		return fmt.Sprintf("UNREAD (git ls-files exit %d)", lsCode)
+	}
+	hidden := len(worktree.Hidden(lsOut))
+	if strings.TrimSpace(out) == "" && hidden == 0 {
 		return "clean"
+	}
+	if hidden > 0 {
+		paths := 0
+		if strings.TrimSpace(out) != "" {
+			paths = strings.Count(strings.TrimRight(out, "\n"), "\n") + 1
+		}
+		return fmt.Sprintf("DIRTY (%d paths differ from HEAD, %d tracked paths marked skip-worktree or assume-unchanged)", paths, hidden)
 	}
 	paths := strings.Count(strings.TrimRight(out, "\n"), "\n") + 1
 	return fmt.Sprintf("DIRTY (%d paths differ from HEAD)", paths)
@@ -239,19 +254,27 @@ func TestClip(t *testing.T) {
 
 func TestWorktreeState(t *testing.T) {
 	for _, c := range []struct {
-		code int
-		out  string
-		want string
+		code   int
+		out    string
+		lsCode int
+		lsOut  string
+		want   string
 	}{
-		{0, "", "clean"},
-		{0, "\n", "clean"},
-		{0, " M a.go\n", "DIRTY (1 paths differ from HEAD)"},
-		{0, " M a.go\n?? b\n", "DIRTY (2 paths differ from HEAD)"},
-		{128, "", "UNREAD (git status exit 128)"},
-		{-2, " M a.go\n", "UNREAD (git status exit -2)"},
+		{0, "", 0, "H a.go\x00", "clean"},
+		{0, "\n", 0, "", "clean"},
+		{0, " M a.go\n", 0, "H a.go\x00", "DIRTY (1 paths differ from HEAD)"},
+		{0, " M a.go\n?? b\n", 0, "H a.go\x00", "DIRTY (2 paths differ from HEAD)"},
+		{128, "", 0, "H a.go\x00", "UNREAD (git status exit 128)"},
+		{-2, " M a.go\n", 0, "H a.go\x00", "UNREAD (git status exit -2)"},
+		{0, "", 128, "H a.go\x00", "UNREAD (git ls-files exit 128)"},
+		{0, " M a.go\n", -2, "", "UNREAD (git ls-files exit -2)"},
+		// Invisible to git status, shown by ls-files -v.
+		{0, "", 0, "H a.go\x00S b.go\x00", "DIRTY (0 paths differ from HEAD, 1 tracked paths marked skip-worktree or assume-unchanged)"},
+		{0, "", 0, "h a.go\x00h b.go\x00", "DIRTY (0 paths differ from HEAD, 2 tracked paths marked skip-worktree or assume-unchanged)"},
+		{0, " M c\n", 0, "s a.go\x00", "DIRTY (1 paths differ from HEAD, 1 tracked paths marked skip-worktree or assume-unchanged)"},
 	} {
-		if got := worktreeState(c.code, c.out); got != c.want {
-			t.Errorf("worktreeState(%d, %q) = %q, want %q", c.code, c.out, got, c.want)
+		if got := worktreeState(c.code, c.out, c.lsCode, c.lsOut); got != c.want {
+			t.Errorf("worktreeState(%d, %q, %d, %q) = %q, want %q", c.code, c.out, c.lsCode, c.lsOut, got, c.want)
 		}
 	}
 }

@@ -4,6 +4,7 @@ go 1.27.5
 
 require (
 	github.com/claimward/claimward-vpn-client v0.17.0
+	github.com/go-hamadryad/hamadryad v0.18.0
 	github.com/go-macos/authorization v0.1.0
 	github.com/go-macos/objc v0.13.0
 	github.com/go-widgets/application v0.18.0

@@ -133,13 +133,13 @@ tasks:
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
           HELPER="dist/Claimward.app/Contents/MacOS/{{.HELPER}}"
           if [ -n "{{.SERVERS}}" ]; then
-            PIN="$(go run ./cmd/pinldflags -helper "$HELPER" -servers "{{.SERVERS}}" -config-out "$APP/Contents/Resources/helper.json")"
+            PIN="$(go run ./cmd/pinldflags --helper "$HELPER" --servers "{{.SERVERS}}" --config-out "$APP/Contents/Resources/helper.json")"
           else
-            PIN="$(go run ./cmd/pinldflags -helper "$HELPER")"
+            PIN="$(go run ./cmd/pinldflags --helper "$HELPER")"
           fi
           go build -ldflags "$PIN" -o "$APP/Contents/MacOS/claimward-installer" ./cmd/claimward-installer
           # The helper-only digest, for dmg:installer to compare against the DMG.
-          go run ./cmd/pinldflags -helper "$HELPER" > "$APP/Contents/Resources/helper.pin"
+          go run ./cmd/pinldflags --helper "$HELPER" >"$APP/Contents/Resources/helper.pin"
           cp deploy/Info.installer.plist "$APP/Contents/Info.plist"
           cp deploy/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
           # Ad-hoc only: there is no Developer ID, so Gatekeeper asks for a
@@ -166,7 +166,7 @@ tasks:
           # The helper inside the DMG must be the one the installer is pinned to.
           MNT="$(mktemp -d)"
           hdiutil attach -readonly -nobrowse -mountpoint "$MNT" dist/Claimward-Installer.dmg >/dev/null
-          GOT="$(go run ./cmd/pinldflags -helper "$MNT/Claimward.app/Contents/MacOS/{{.HELPER}}" || true)"
+          GOT="$(go run ./cmd/pinldflags --helper "$MNT/Claimward.app/Contents/MacOS/{{.HELPER}}" || true)"
           hdiutil detach "$MNT" >/dev/null
           WANT="$(cat "dist/Claimward Installer.app/Contents/Resources/helper.pin")"
           if [ -z "$GOT" ] || [ "$GOT" != "$WANT" ]; then
@@ -179,7 +179,7 @@ tasks:
           # "<HEAD> clean|dirty <sha256>", read by the e2e test (a clean
           # worktree alone says nothing about a gitignored dist/ built earlier).
           # A failing git is an error, never "clean".
-          go run ./cmd/dmgstamp -dmg dist/Claimward-Installer.dmg -out dist/Claimward-Installer.dmg.head
+          go run ./cmd/dmgstamp --dmg dist/Claimward-Installer.dmg --out dist/Claimward-Installer.dmg.head
           echo "built dist/Claimward-Installer.dmg ($(du -h dist/Claimward-Installer.dmg | cut -f1))"
         silent: true
 
