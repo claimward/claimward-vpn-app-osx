@@ -299,3 +299,59 @@ func TestContentModifiedRefusals(t *testing.T) {
 		}
 	})
 }
+
+// A batch that fills up mid-scan is hashed at once, and its failure ends the
+// scan: it must not be left for a later, luckier batch to mask.
+func TestContentModifiedFailureOfAFullBatchIsAnError(t *testing.T) {
+	d := t.TempDir()
+	zero := strings.Repeat("0", 40)
+	var ls strings.Builder
+	for i := 0; ls.Len() < 2*maxBatchBytes; i++ {
+		name := strings.Repeat("n", 240) + strconv.Itoa(i)
+		write(t, d, name, "x")
+		ls.WriteString("100644 " + zero + " 0\t" + name + "\x00")
+	}
+	calls := 0
+	run := func(args ...string) (string, int, error) {
+		calls++
+		if calls == 1 {
+			return "", 128, nil
+		}
+		return strings.Repeat(zero+"\n", len(args)-2), 0, nil
+	}
+	if _, err := ContentModified(d, run, ls.String()); err == nil || !strings.Contains(err.Error(), "exited 128") {
+		t.Errorf("err = %v; want the first batch's failure", err)
+	}
+}
+
+// Check passes on the failures of the two commands it added.
+func TestCheckStageFailuresAreErrors(t *testing.T) {
+	d := t.TempDir()
+	base := fake(d, nil, answer{}, answer{}, answer{})
+	stage := func(out string, code int, err error) Runner {
+		return func(args ...string) (string, int, error) {
+			if args[0] == "ls-files" {
+				for _, x := range args {
+					if x == "-s" {
+						return out, code, err
+					}
+				}
+			}
+			return base(args...)
+		}
+	}
+	for name, tc := range map[string]struct {
+		run  Runner
+		want string
+	}{
+		"stage exit":   {stage("", 128, nil), "git ls-files -s exited 128"},
+		"stage run":    {stage("", 0, errors.New("boom")), "git ls-files -s: boom"},
+		"stage record": {stage("garbage\x00", 0, nil), "unreadable"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Check(d, tc.run); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v; want one containing %q", err, tc.want)
+			}
+		})
+	}
+}
