@@ -6,16 +6,19 @@ a menu-bar status item — drawn by [go-widgets](https://github.com/go-widgets),
 the system's own text fields and pop-up buttons embedded in it. There is no webview,
 no local web server and no JavaScript.
 
-The CI release workflow attaches `Claimward.dmg` to each tagged version's
-[release](https://github.com/claimward/claimward-vpn-app-osx/releases). The graphical
-installer, `Claimward-Installer.dmg`, is not built by CI yet: it was uploaded by
-hand to v0.13.0 and v0.13.1. Neither DMG is signed with a Developer ID or
+The CI release workflow attaches both DMGs to each tagged version's
+[release](https://github.com/claimward/claimward-vpn-app-osx/releases), from
+v0.13.2 on; for v0.13.0 and v0.13.1 the graphical installer was built locally
+and uploaded by hand. Next to `Claimward-Installer.dmg` it attaches
+`Claimward-Installer.dmg.sha256` and `Claimward-Installer.dmg.head` (the commit
+it was built from, whether the worktree was clean, and the DMG's SHA-256; see
+[Release & CI](#release--ci)). Neither DMG is signed with a Developer ID or
 notarized (internal use), so macOS asks you to allow the first launch (see
 [Graphical installer](#graphical-installer-dmg-internal-use)):
 
 - **`Claimward-Installer.dmg`**
-  ([v0.13.1](https://github.com/claimward/claimward-vpn-app-osx/releases/download/v0.13.1/Claimward-Installer.dmg),
-  SHA-256 `c516211e4aacf4ba5c5853aa4e5c725765cc3d3e86a036b439089fc7deb4a7d0`):
+  ([v0.13.2](https://github.com/claimward/claimward-vpn-app-osx/releases/download/v0.13.2/Claimward-Installer.dmg),
+  SHA-256 `b463f2d1de0ae5725cf0a0192b6951da9f13118e68b49c3c11a374ce5bd55bcf`):
   the graphical installer. It places `Claimward.app` and installs the privileged
   helper after you approve it as an administrator. Uninstall with the same
   installer (**Uninstall from this destination**), or the helper alone with
@@ -190,8 +193,8 @@ shasum -a 256 ~/Downloads/Claimward-Installer.dmg
 ```
 
 The digest must equal the one shown for the asset on the GitHub release page
-(GitHub displays an asset's SHA-256) and, for v0.13.1,
-`c516211e4aacf4ba5c5853aa4e5c725765cc3d3e86a036b439089fc7deb4a7d0`. Only when it
+(GitHub displays an asset's SHA-256) and, for v0.13.2,
+`b463f2d1de0ae5725cf0a0192b6951da9f13118e68b49c3c11a374ce5bd55bcf`. Only when it
 matches, follow Apple's guide ("Open a Mac app from an unknown developer",
 support.apple.com): try to open `Claimward Installer` once, then System Settings
 \> Privacy & Security > Security > **Open Anyway** (available for about an hour
@@ -379,11 +382,18 @@ release build.
 
 `.github/workflows/release.yml` runs on `v*` tags:
 
-- **`dmg`** (GitHub-hosted `macos-26`): builds the DMG and, when signing secrets
-  are set, signs it with a Developer ID identity and notarizes + staples it; then
-  uploads `Claimward.dmg` to the release. Without secrets it falls back to an
-  ad-hoc signature (fine for local/VM use, but Gatekeeper blocks a *downloaded*
-  unsigned DMG).
+- **`dmg`** (GitHub-hosted `macos-26`): builds both DMGs (`task dmg` and
+  `task dmg:installer`) and, when signing secrets are set, signs them with a
+  Developer ID identity and notarizes + staples them; then `cmd/stampcheck`
+  refuses the release unless `Claimward-Installer.dmg.head` names the tagged
+  commit, a clean worktree and the DMG's own SHA-256. It uploads
+  `Claimward.dmg`, `Claimward-Installer.dmg`, `Claimward-Installer.dmg.sha256`
+  and `Claimward-Installer.dmg.head` to the release. Without secrets it falls
+  back to an ad-hoc signature (fine for local/VM use, but Gatekeeper blocks a
+  *downloaded* unsigned DMG). The build is not reproducible across machines: a
+  DMG built locally pins a different helper digest than the release's, so
+  verify a downloaded DMG against the release's SHA-256, never against a local
+  build.
 - **`deploy-test`** (self-hosted Apple Silicon): runs the Tart VM deploy test
   against the built DMG. GitHub-hosted macOS runners can't nest virtualization,
   so this needs a self-hosted runner with Tart and the repo variable
