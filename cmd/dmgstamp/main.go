@@ -83,8 +83,8 @@ func newRootCmd(git gitRun) *cobra.Command {
 }
 
 // state is "clean" only when the HEAD-tree comparison answered with no difference AND
-// no tracked file is marked skip-worktree or assume-unchanged, which git status
-// does not report; any such file makes it "dirty".
+// no tracked file is marked skip-worktree or assume-unchanged (a status ignores
+// the content of such a file); any such file makes it "dirty".
 func state(git gitRun) (string, error) {
 	wd, err := getwd()
 	if err != nil {

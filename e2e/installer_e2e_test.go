@@ -13,8 +13,6 @@
 package e2e
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -49,24 +47,6 @@ func repoRoot(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return d
-}
-
-// privateCopy reads src once, writes exactly those bytes to a file in dir
-// (created 0700) and returns that path and the sha256 of the bytes written.
-func privateCopy(src, dir string) (path, sum string, err error) {
-	b, err := os.ReadFile(src)
-	if err != nil {
-		return "", "", err
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return "", "", err
-	}
-	path = filepath.Join(dir, "in.dmg")
-	if err := os.WriteFile(path, b, 0o600); err != nil {
-		return "", "", err
-	}
-	s := sha256.Sum256(b)
-	return path, hex.EncodeToString(s[:]), nil
 }
 
 // pinFromDMG mounts dmg read-only, with no Finder window, at mnt (a durable
@@ -137,10 +117,12 @@ func TestInstallerE2E(t *testing.T) {
 	// uses that copy only, so a file replaced in place after the digest was
 	// taken is never the one mounted.
 	origDMG := dmg
-	dmg, hostSum, err := privateCopy(origDMG, filepath.Join(logdir, "dmg-"+stamp))
+	copyDir := filepath.Join(logdir, "dmg-"+stamp)
+	dmg, hostSum, err := privateCopy(origDMG, copyDir)
 	if err != nil {
 		r.fatalf("copy the DMG %s to a private directory: %v", origDMG, err)
 	}
+	defer os.RemoveAll(copyDir) // the copy is of no use after the run
 	r.logf("DMG: %s (private copy %s) sha256=%s", origDMG, dmg, hostSum)
 	// The build stamp sits next to the DMG that was named, default or override:
 	// an override is held to the same digest and HEAD check before it is mounted.

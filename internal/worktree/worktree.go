@@ -32,6 +32,11 @@
 //     replaced by: every git call runs with --no-replace-objects;
 //   - core.fileMode=false would hide a chmod: it is forced to true, and the
 //     executable bit of every file on disk is compared with HEAD's mode;
+//   - a promisor remote and a missing object make git fetch lazily, running
+//     remote.<name>.uploadpack from .git/config: `--no-lazy-fetch` and
+//     GIT_NO_LAZY_FETCH=1 on every call, so a missing object is an error;
+//   - `git ls-files --others` lists neither a FIFO/device/socket nor a `.git`
+//     entry inside a tracked directory: Odd walks the worktree with lstat;
 //   - any untracked file, whatever hides it (.gitignore files, which may
 //     themselves be untracked, .git/info/exclude, core.excludesFile): the
 //     untracked files are listed with no exclusion source at all, and only
@@ -361,6 +366,9 @@ func blobID(hexLen int, data []byte) (string, error) {
 
 // Env returns environ without the GIT_ variables that redirect git to another
 // repository or configuration; GIT_EXEC_PATH only locates git's own programs.
+// GIT_NO_LAZY_FETCH=1 is always set: a missing object must be an error, never a
+// fetch that runs the remote.<name>.uploadpack of the repository's own config
+// (git(1), GIT_NO_LAZY_FETCH; git --no-lazy-fetch).
 func Env(environ []string) []string {
 	var keep []string
 	for _, kv := range environ {
@@ -369,13 +377,13 @@ func Env(environ []string) []string {
 		}
 		keep = append(keep, kv)
 	}
-	return keep
+	return append(keep, "GIT_NO_LAZY_FETCH=1")
 }
 
-// Command is `git --no-replace-objects -C dir <ConfigArgs> args...` with a
-// scrubbed environment.
+// Command is `git --no-replace-objects --no-lazy-fetch -C dir <ConfigArgs>
+// args...` with a scrubbed environment.
 func Command(dir string, args ...string) *exec.Cmd {
-	full := append([]string{"--no-replace-objects", "-C", dir}, ConfigArgs...)
+	full := append([]string{"--no-replace-objects", "--no-lazy-fetch", "-C", dir}, ConfigArgs...)
 	c := exec.Command("git", append(full, args...)...)
 	c.Env = Env(os.Environ())
 	return c
@@ -513,7 +521,80 @@ func check(dir string, run Runner, depth int) (Report, error) {
 		return r, err
 	}
 	r.Untracked = len(Untracked(un))
+	odd, err := Odd(dir, tree)
+	if err != nil {
+		return r, err
+	}
+	r.Untracked += len(odd)
 	return r, nil
+}
+
+// Odd walks the worktree with lstat, never following a symlink, and returns
+// what `git ls-files --others` does not report and no commit can hold: a FIFO,
+// device or socket, and a `.git` entry of any kind below the top (the top .git
+// is git's own). A gitlink's directory is left to the submodule's own check, and
+// the AllowedUntracked directories are not entered. More than MaxTracked
+// entries, or an unreadable directory, is an error.
+func Odd(dir string, tree []Entry) ([]string, error) {
+	links := map[string]bool{}
+	for _, e := range tree {
+		if e.Mode == "160000" {
+			links[e.Path] = true
+		}
+	}
+	var odd []string
+	seen := 0
+	var walk func(rel string) error
+	walk = func(rel string) error {
+		ents, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(rel)))
+		if err != nil {
+			return err
+		}
+		for _, de := range ents {
+			name := de.Name()
+			if rel == "" && name == ".git" {
+				continue
+			}
+			p := name
+			if rel != "" {
+				p = rel + "/" + name
+			}
+			if seen++; seen > MaxTracked {
+				return fmt.Errorf("more than %d entries in the worktree: not walked", MaxTracked)
+			}
+			if name == ".git" {
+				odd = append(odd, p)
+				continue
+			}
+			t := de.Type()
+			switch {
+			case t.IsDir():
+				if links[p] || (rel == "" && allowedDir(p)) {
+					continue
+				}
+				if err := walk(p); err != nil {
+					return err
+				}
+			case t&(os.ModeSymlink) != 0 || t.IsRegular():
+			default:
+				odd = append(odd, p)
+			}
+		}
+		return nil
+	}
+	if err := walk(""); err != nil {
+		return nil, err
+	}
+	return odd, nil
+}
+
+func allowedDir(p string) bool {
+	for _, a := range AllowedUntracked {
+		if p+"/" == a {
+			return true
+		}
+	}
+	return false
 }
 
 func ok(run Runner, what string, args []string) (string, error) {

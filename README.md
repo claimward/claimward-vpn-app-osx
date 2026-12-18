@@ -300,9 +300,14 @@ and the raw content of each file on disk is hashed (`git hash-object
 --no-filters`: no clean filter or `core.autocrlf` runs, so a filtered or
 CRLF-converted file reads dirty) and compared with HEAD's blob id (symlinks by
 their target text, the executable bit by the HEAD mode, submodules by their
-checked-out commit; the index is not written). git runs without
+checked-out commit, and each submodule must itself be a clean worktree; the index
+is not written). The worktree is also walked with `lstat` (no symlink is followed):
+a FIFO, device or socket, and a `.git` entry anywhere below the top, count as
+untracked, because `git ls-files --others` does not list them. git runs without
 `core.fsmonitor`, the untracked cache or the commit-graph, with `core.fileMode=true`, with
-`--no-replace-objects` (a `refs/replace` entry cannot change what HEAD is), with the
+`--no-replace-objects` (a `refs/replace` entry cannot change what HEAD is), with
+`--no-lazy-fetch` and `GIT_NO_LAZY_FETCH=1` (a missing object is an error, never a
+fetch that runs a command from the repository's own configuration), with the
 `GIT_*` environment scrubbed, and with its output bounded to 128 MiB; a git whose
 output pipe is held open after the 2-minute timeout is abandoned five seconds later. `dmgstamp` and `pinldflags` refuse a symlink as
 `--out` / `--config-out`.

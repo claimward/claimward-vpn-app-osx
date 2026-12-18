@@ -169,17 +169,31 @@ func TestSymlinks(t *testing.T) {
 	cleanWant(t, d, false, "symlink replaced by a file")
 }
 
-func TestGitlinkIsLeftToStatus(t *testing.T) {
+// A gitlink is clean only when the submodule is at the committed commit AND is
+// itself a clean worktree (submoduleClean checks both).
+func TestGitlinkIsCleanOnlyForACleanSubmoduleAtTheRecordedCommit(t *testing.T) {
 	d := realRepo(t)
 	sub := filepath.Join(d, "sub")
 	if err := os.Mkdir(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	git(t, sub, "init", "-q")
-	git(t, sub, "commit", "-q", "--allow-empty", "-m", "s")
+	write(t, sub, "s.txt", "s")
+	git(t, sub, "add", "s.txt")
+	git(t, sub, "commit", "-q", "-m", "s")
 	git(t, d, "add", "sub")
 	git(t, d, "commit", "-q", "-m", "sub")
 	cleanWant(t, d, true, "clean gitlink")
+	write(t, sub, "s.txt", "t")
+	cleanWant(t, d, false, "tracked file edited inside the submodule")
+	write(t, sub, "s.txt", "s")
+	cleanWant(t, d, true, "submodule restored")
+	write(t, sub, "extra", "x")
+	cleanWant(t, d, false, "untracked file inside the submodule")
+	_ = os.Remove(filepath.Join(sub, "extra"))
+	mkfifo(t, filepath.Join(sub, "pipe"))
+	cleanWant(t, d, false, "FIFO inside the submodule")
+	_ = os.Remove(filepath.Join(sub, "pipe"))
 	git(t, sub, "commit", "-q", "--allow-empty", "-m", "s2")
 	cleanWant(t, d, false, "gitlink moved")
 }
@@ -306,9 +320,12 @@ func TestForgedIndexBehindCacheTreeIsDirty(t *testing.T) {
 	}
 }
 
-// A commit-graph naming another root tree for HEAD must be ignored
-// (core.commitGraph=false): HEAD's tree is the real one, so a worktree and
-// index holding the other commit's content are dirty.
+// A commit-graph naming another root tree for HEAD must be ignored: HEAD's tree
+// is the real one, so a worktree and index holding the other commit's content
+// are dirty. This is a regression guard on the verdict: `ls-tree HEAD` reads the
+// commit object, not the graph, so it also passes without core.commitGraph=false
+// (git 2.54); that flag is defence in depth, pinned by
+// TestConfigArgsIgnoreTheCommitGraph.
 func TestForgedCommitGraphIsIgnored(t *testing.T) {
 	d := secRepo(t)
 	a := strings.TrimSpace(git(t, d, "rev-parse", "HEAD^{tree}"))

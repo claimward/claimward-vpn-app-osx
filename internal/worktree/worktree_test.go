@@ -16,16 +16,21 @@ import (
 func TestEnv(t *testing.T) {
 	in := []string{"PATH=/bin", "GIT_DIR=/x", "GIT_WORK_TREE=/y", "GIT_INDEX_FILE=/i", "GIT_OBJECT_DIRECTORY=/o",
 		"GIT_COMMON_DIR=/c", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_GLOBAL=/g", "GIT_CEILING_DIRECTORIES=/", "GIT_EXEC_PATH=/e", "HOME=/h", "MYGIT_DIR=z"}
-	want := []string{"PATH=/bin", "GIT_EXEC_PATH=/e", "HOME=/h", "MYGIT_DIR=z"}
+	want := []string{"PATH=/bin", "GIT_EXEC_PATH=/e", "HOME=/h", "MYGIT_DIR=z", "GIT_NO_LAZY_FETCH=1"}
 	if got := Env(in); !reflect.DeepEqual(got, want) {
 		t.Errorf("Env = %q, want %q", got, want)
+	}
+	// An inherited GIT_NO_LAZY_FETCH=0 must not re-enable the lazy fetch.
+	got := Env([]string{"GIT_NO_LAZY_FETCH=0", "PATH=/bin"})
+	if want := []string{"PATH=/bin", "GIT_NO_LAZY_FETCH=1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Env with GIT_NO_LAZY_FETCH=0 = %q, want %q", got, want)
 	}
 }
 
 func TestCommand(t *testing.T) {
 	t.Setenv("GIT_DIR", "/elsewhere")
 	c := Command("/some/dir", "status")
-	want := []string{"git", "--no-replace-objects", "-C", "/some/dir", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.commitGraph=false", "-c", "core.fileMode=true", "status"}
+	want := []string{"git", "--no-replace-objects", "--no-lazy-fetch", "-C", "/some/dir", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.commitGraph=false", "-c", "core.fileMode=true", "status"}
 	if !reflect.DeepEqual(c.Args, want) {
 		t.Errorf("Args = %q, want %q", c.Args, want)
 	}
