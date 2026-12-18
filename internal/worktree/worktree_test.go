@@ -25,7 +25,7 @@ func TestEnv(t *testing.T) {
 func TestCommand(t *testing.T) {
 	t.Setenv("GIT_DIR", "/elsewhere")
 	c := Command("/some/dir", "status")
-	want := []string{"git", "-C", "/some/dir", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status"}
+	want := []string{"git", "--no-replace-objects", "-C", "/some/dir", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.fileMode=true", "status"}
 	if !reflect.DeepEqual(c.Args, want) {
 		t.Errorf("Args = %q, want %q", c.Args, want)
 	}

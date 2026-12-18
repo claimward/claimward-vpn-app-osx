@@ -17,8 +17,11 @@
 //   - a cached stat that matches a rewritten file (same size, recorded
 //     timestamps, or an fsmonitor that let git refresh the index without
 //     reading the file) makes git status call it clean: no tracked file is
-//     taken as clean on its stat data, ContentModified hashes its content and
-//     compares it with the indexed blob;
+//     taken as clean on its stat data, ContentModified hashes its raw content
+//     (no clean filter runs) and compares it with the indexed blob;
+//   - refs/replace objects would let a replaced HEAD read as the commit it was
+//     replaced by: every git call runs with --no-replace-objects;
+//   - core.fileMode=false would hide a chmod: it is forced to true;
 //   - any untracked file, whatever hides it (.gitignore files, which may
 //     themselves be untracked, .git/info/exclude, core.excludesFile): the
 //     untracked files are listed with no exclusion source at all, and only
@@ -30,6 +33,7 @@
 package worktree
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1" //nolint:gosec // git's own object id, not a security use
 	"crypto/sha256"
@@ -56,8 +60,9 @@ var WaitDelay = 5 * time.Second
 // files inside them do not make a worktree dirty. Anything else untracked does.
 var AllowedUntracked = []string{"bin/", "dist/", ".task/"}
 
-// ConfigArgs precede every git command: no fsmonitor, no untracked cache.
-var ConfigArgs = []string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"}
+// ConfigArgs precede every git command: no fsmonitor, no untracked cache, and
+// the executable bit always compared.
+var ConfigArgs = []string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.fileMode=true"}
 
 // StatusArgs list the tracked paths that differ from HEAD or the index
 // (untracked files are listed by UntrackedArgs).
@@ -137,10 +142,14 @@ const maxBatchBytes = 64 << 10
 // entry whose mtime is not older than the index's is compared by content).
 // So no cached stat is trusted here, and the index is not written:
 //
-//   - a regular file is hashed by `git hash-object -- <paths>`, which reads the
-//     file and applies the clean filters, the attributes and core.autocrlf as
-//     git add would (git-hash-object(1): filters are skipped only with
-//     --no-filters), then compared with the entry's object id;
+//   - a regular file is hashed by `git hash-object --no-filters -- <paths>`,
+//     which reads the file and hashes its raw bytes (git-hash-object(1):
+//     --no-filters hashes the file as is, whatever the attributes), then
+//     compared with the entry's object id. No clean filter runs: one is code
+//     taken from .git/config or .git/info/attributes, and may answer the
+//     committed blob whatever the file holds. A repository that stores a
+//     filtered or CRLF-converted content therefore reads as modified: it fails
+//     safe, and this repository tracks no .gitattributes;
 //   - a symlink is compared as git stores it, the blob of its target text,
 //     hashed here with the repository's own algorithm (40 hex digits: SHA-1,
 //     64: SHA-256);
@@ -149,7 +158,7 @@ const maxBatchBytes = 64 << 10
 //     an unmerged entry (stage > 0) is modified.
 //
 // A mode change is not a content change and stays with git status, which
-// compares the executable bit whatever the timestamps. An error is returned
+// compares the executable bit (ConfigArgs forces core.fileMode=true). An error is returned
 // when git cannot hash a file or the index is larger than MaxTracked.
 func ContentModified(dir string, run Runner, lsStage string) ([]string, error) {
 	var modified, batch []string
@@ -159,7 +168,7 @@ func ContentModified(dir string, run Runner, lsStage string) ([]string, error) {
 		if len(batch) == 0 {
 			return nil
 		}
-		out, err := ok(run, "hash-object", append([]string{"hash-object", "--"}, batch...))
+		out, err := ok(run, "hash-object", append([]string{"hash-object", "--no-filters", "--"}, batch...))
 		if err != nil {
 			return err
 		}
@@ -265,16 +274,41 @@ func Env(environ []string) []string {
 	return keep
 }
 
-// Command is `git -C dir <ConfigArgs> args...` with a scrubbed environment.
+// Command is `git --no-replace-objects -C dir <ConfigArgs> args...` with a
+// scrubbed environment.
 func Command(dir string, args ...string) *exec.Cmd {
-	full := append([]string{"-C", dir}, ConfigArgs...)
+	full := append([]string{"--no-replace-objects", "-C", dir}, ConfigArgs...)
 	c := exec.Command("git", append(full, args...)...)
 	c.Env = Env(os.Environ())
 	return c
 }
 
+// MaxOutput bounds the stdout Run keeps; git is killed when it writes more, and
+// Run returns an error (an unread answer is never a clean one).
+var MaxOutput = 128 << 20
+
+// capWriter keeps at most max bytes and calls over once, at the first excess.
+type capWriter struct {
+	buf  bytes.Buffer
+	max  int
+	over func()
+	full bool
+}
+
+func (w *capWriter) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.max {
+		if !w.full {
+			w.full = true
+			w.over()
+		}
+		return 0, errors.New("output limit reached")
+	}
+	return w.buf.Write(p)
+}
+
 // Run runs Command, killed after Timeout, and returns its stdout and exit
-// code; err is set when git could not be run at all or ran out of time.
+// code; err is set when git could not be run at all, ran out of time or wrote
+// more than MaxOutput bytes.
 func Run(dir string, args ...string) (string, int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), Timeout)
 	defer cancel()
@@ -282,10 +316,16 @@ func Run(dir string, args ...string) (string, int, error) {
 	cc := exec.CommandContext(ctx, c.Path, c.Args[1:]...)
 	cc.Env = c.Env
 	cc.WaitDelay = WaitDelay
-	b, err := cc.Output()
+	w := &capWriter{max: MaxOutput, over: cancel}
+	cc.Stdout = w
+	err := cc.Run()
+	if w.full {
+		return "", 0, fmt.Errorf("git %s: more than %d bytes of output", strings.Join(args, " "), MaxOutput)
+	}
 	if ctx.Err() != nil {
 		return "", 0, fmt.Errorf("git %s: %w", strings.Join(args, " "), ctx.Err())
 	}
+	b := w.buf.Bytes()
 	var ee *exec.ExitError
 	if errors.As(err, &ee) {
 		return string(b), ee.ExitCode(), nil

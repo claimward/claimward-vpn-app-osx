@@ -191,17 +191,89 @@ func TestSkipWorktreeAndAssumeUnchangedStayDirty(t *testing.T) {
 	}
 }
 
-// The clean filters apply: a CRLF worktree file is the committed LF blob when
-// core.autocrlf is on.
-func TestCleanFilterIsHonoured(t *testing.T) {
+// No clean filter runs: the raw bytes are compared, so a filter that answers
+// the committed blob whatever the file holds cannot make an edit read clean.
+func TestCleanFilterCannotHideAnEdit(t *testing.T) {
 	d := realRepo(t)
-	git(t, d, "config", "core.autocrlf", "true")
-	write(t, d, "t.txt", "a\r\nb\r\n")
+	if err := os.WriteFile(filepath.Join(d, ".git", "info", "attributes"), []byte("* filter=orig\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, d, "config", "filter.orig.clean", "git cat-file blob HEAD:%f")
+	write(t, d, "f", "2") // same size as the committed "1"
+	if st := plainStatus(t, d); st != "" {
+		t.Logf("git status already sees the change (%q)", st)
+	}
+	cleanWant(t, d, false, "same-size edit behind a clean filter")
+}
+
+// A CRLF file under a text attribute is not the committed LF blob: the raw
+// bytes differ, and the verdict fails safe to dirty.
+func TestCRLFUnderTextAttributeIsDirty(t *testing.T) {
+	d := realRepo(t)
+	if err := os.WriteFile(filepath.Join(d, ".git", "info", "attributes"), []byte("t.txt text\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write(t, d, "t.txt", "a\nb\n")
 	git(t, d, "add", "t.txt")
 	git(t, d, "commit", "-q", "-m", "t")
-	cleanWant(t, d, true, "CRLF file, autocrlf")
-	write(t, d, "t.txt", "a\r\nc\r\n")
-	cleanWant(t, d, false, "CRLF file edited")
+	cleanWant(t, d, true, "LF file")
+	write(t, d, "t.txt", "a\r\nb\r\n")
+	cleanWant(t, d, false, "CRLF on disk, LF committed")
+}
+
+// refs/replace must not change what HEAD is: after `git replace A B` a plain
+// git status compares with B, and calls a worktree holding B's files clean.
+func TestReplaceObjectsAreIgnored(t *testing.T) {
+	d := realRepo(t) // commit A: f = "1"
+	a := strings.TrimSpace(git(t, d, "rev-parse", "HEAD"))
+	write(t, d, "f", "2")
+	git(t, d, "commit", "-q", "-a", "-m", "B")
+	b := strings.TrimSpace(git(t, d, "rev-parse", "HEAD"))
+	git(t, d, "reset", "-q", "--hard", a)
+	write(t, d, "f", "2")
+	git(t, d, "add", "f")
+	git(t, d, "replace", a, b)
+	if st := plainStatus(t, d); st != "" {
+		t.Skipf("git status sees the change (%q): no premise", st)
+	}
+	cleanWant(t, d, false, "worktree holds B's content, HEAD is A (replaced by B)")
+}
+
+// core.fileMode=false hides a chmod from git status; Check must not.
+func TestFileModeFalseDoesNotHideChmod(t *testing.T) {
+	d := realRepo(t)
+	git(t, d, "config", "core.fileMode", "false")
+	if err := os.Chmod(filepath.Join(d, "f"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if st := plainStatus(t, d); st != "" {
+		t.Skipf("git status sees the chmod (%q): no premise", st)
+	}
+	cleanWant(t, d, false, "chmod 755 with core.fileMode=false")
+}
+
+// Run stops git and fails when it writes more than MaxOutput bytes.
+func TestRunBoundsItsOutput(t *testing.T) {
+	d := realRepo(t)
+	old := MaxOutput
+	MaxOutput = 1024
+	defer func() { MaxOutput = old }()
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := Run(d, "-c", "alias.big=!yes", "big")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "bytes of output") {
+			t.Errorf("Run err = %v; want the output bound error", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("Run did not return: the output is not bounded")
+	}
+	if out, code, err := Run(d, "rev-parse", "--is-inside-work-tree"); err != nil || code != 0 || out != "true\n" {
+		t.Errorf("a small answer = %q, %d, %v", out, code, err)
+	}
 }
 
 // More paths than one hash-object call takes still all get compared, and the

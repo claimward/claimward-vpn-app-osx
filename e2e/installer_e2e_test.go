@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/claimward/claimward-vpn-app-osx/internal/pinflags"
 	"github.com/claimward/claimward-vpn-app-osx/internal/worktree"
 )
 
@@ -76,9 +77,11 @@ func pinFromDMG(t *testing.T, dmg, mnt string) (pin []byte, from string, err err
 				err = fmt.Errorf("hdiutil detach %s: %s", mnt, y)
 			}
 		}
+		// An empty mount point left behind is clutter; os.Remove refuses a
+		// directory that is still a mounted volume's root with content.
+		_ = os.Remove(mnt)
 	}()
-	p := filepath.Join(mnt, "Claimward Installer.app", "Contents", "Resources", "helper.pin")
-	b, rerr := os.ReadFile(p)
+	b, rerr := pinflags.ReadFileIn(mnt, "Claimward Installer.app", "Contents", "Resources", "helper.pin")
 	if rerr != nil {
 		return nil, "", rerr
 	}
@@ -104,16 +107,6 @@ func TestInstallerE2E(t *testing.T) {
 		r.fatalf("create log dir %s: %v", logdir, err)
 	}
 	stamp := time.Now().Format("20060102-150405")
-
-	// pin: the same ldflags the installer binary of the DMG under test was built
-	// with, read from that DMG: builds are not reproducible across machines, so a
-	// pin read from the local dist/ is the wrong one for a DMG built elsewhere.
-	pinB, pinFrom, err := pinFromDMG(t, dmg, filepath.Join(logdir, "pin-"+stamp))
-	if err != nil {
-		r.fatalf("read helper.pin from the DMG %s: %v", dmg, err)
-	}
-	pin := strings.TrimSpace(string(pinB))
-	r.logf("pin source: %s", pinFrom)
 
 	// The same scrubbed git (no inherited GIT_* variables, no fsmonitor) as the
 	// worktree check, so the logged HEAD is the one of the directory under test.
@@ -141,6 +134,23 @@ func TestInstallerE2E(t *testing.T) {
 	} else {
 		r.logf("DMG build: not checked (E2E_DMG override)")
 	}
+
+	// pin: the same ldflags the installer binary of the DMG under test was built
+	// with, read from that DMG (builds are not reproducible across machines, so a
+	// pin read from the local dist/ is the wrong one for a DMG built elsewhere).
+	// The DMG is mounted only after its digest and stamp were checked above, and
+	// the pin is used, or even logged, only once it is exactly the flags
+	// cmd/pinldflags writes: -ldflags accepts -o and -extld, so a pin from a DMG
+	// built elsewhere is otherwise code execution on this host.
+	pinB, pinFrom, err := pinFromDMG(t, dmg, filepath.Join(logdir, "pin-"+stamp))
+	if err != nil {
+		r.fatalf("read helper.pin from the DMG %s: %v", dmg, err)
+	}
+	pin, err := pinflags.Validate(strings.TrimSpace(string(pinB)))
+	if err != nil {
+		r.fatalf("the DMG %s: %v", dmg, err)
+	}
+	r.logf("pin source: %s", pinFrom)
 	r.logf("pin ldflags: %s", pin)
 
 	// --- host builds: GUI back-end test binary (with the pin) and the probe --
