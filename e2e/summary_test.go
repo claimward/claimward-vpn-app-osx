@@ -104,6 +104,9 @@ func worktreeState(r worktree.Report, err error) string {
 	if r.Hidden > 0 {
 		s += fmt.Sprintf(", %d tracked paths marked skip-worktree or assume-unchanged", r.Hidden)
 	}
+	if r.Modified > 0 {
+		s += fmt.Sprintf(", %d tracked paths whose content is not the indexed one", r.Modified)
+	}
 	if r.Untracked > 0 {
 		s += fmt.Sprintf(", %d untracked paths", r.Untracked)
 	}
@@ -264,6 +267,8 @@ func TestWorktreeState(t *testing.T) {
 		{worktree.Report{Changed: 1, Hidden: 2}, nil, "DIRTY (1 paths differ from HEAD, 2 tracked paths marked skip-worktree or assume-unchanged)"},
 		// Untracked, e.g. hidden only by .git/info/exclude.
 		{worktree.Report{Untracked: 1}, nil, "DIRTY (0 paths differ from HEAD, 1 untracked paths)"},
+		// Stat-clean for git status, different content on disk.
+		{worktree.Report{Modified: 1}, nil, "DIRTY (0 paths differ from HEAD, 1 tracked paths whose content is not the indexed one)"},
 		{worktree.Report{Changed: 1, Hidden: 1, Untracked: 3}, nil, "DIRTY (1 paths differ from HEAD, 1 tracked paths marked skip-worktree or assume-unchanged, 3 untracked paths)"},
 	} {
 		if got := worktreeState(c.r, c.err); got != c.want {

@@ -44,6 +44,9 @@ func fakeGitAll(statusOut string, statusCode int, statusErr error, lsOut string,
 				if a == "--others" {
 					return othersOut, othersCode, othersErr
 				}
+				if a == "-s" {
+					return "", 0, nil // no entry to compare with the disk
+				}
 			}
 			return lsOut, lsCode, lsErr
 		}

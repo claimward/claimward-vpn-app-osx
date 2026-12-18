@@ -62,6 +62,9 @@ func fake(dir string, top *answer, status, ls, others answer) Runner {
 				if x == "--others" {
 					a = others
 				}
+				if x == "-s" {
+					return "", 0, nil // no entry to compare with the disk
+				}
 			}
 		}
 		return a.out, a.code, a.err

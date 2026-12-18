@@ -14,6 +14,11 @@
 //   - `core.worktree`, or a directory below the top of the worktree, make git
 //     look at another tree or at a part of it: `rev-parse --show-toplevel`
 //     must be the very directory asked about, or Check is an error;
+//   - a cached stat that matches a rewritten file (same size, recorded
+//     timestamps, or an fsmonitor that let git refresh the index without
+//     reading the file) makes git status call it clean: no tracked file is
+//     taken as clean on its stat data, ContentModified hashes its content and
+//     compares it with the indexed blob;
 //   - any untracked file, whatever hides it (.gitignore files, which may
 //     themselves be untracked, .git/info/exclude, core.excludesFile): the
 //     untracked files are listed with no exclusion source at all, and only
@@ -26,8 +31,12 @@ package worktree
 
 import (
 	"context"
+	"crypto/sha1" //nolint:gosec // git's own object id, not a security use
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -37,6 +46,11 @@ import (
 
 // Timeout bounds every git command run by Run.
 var Timeout = 2 * time.Minute
+
+// WaitDelay is how long Run waits, after Timeout has killed git, for git's
+// output pipe to close: a grandchild (a filter, a hook) that inherited it
+// would otherwise keep Run blocked long after the deadline (os/exec Cmd.WaitDelay).
+var WaitDelay = 5 * time.Second
 
 // AllowedUntracked are the top-level directories the build writes; untracked
 // files inside them do not make a worktree dirty. Anything else untracked does.
@@ -102,6 +116,142 @@ func Hidden(out string) []string {
 	return paths
 }
 
+// LsStageArgs list every index entry as `<mode> <object id> <stage>\t<path>`;
+// ContentModified compares each with the file on disk.
+var LsStageArgs = []string{"ls-files", "-s", "-z"}
+
+// MaxTracked bounds the index entries ContentModified will compare; a larger
+// index is an error (an unread worktree is never a clean one).
+var MaxTracked = 1 << 20
+
+// maxBatchBytes bounds the paths handed to one `git hash-object` call.
+const maxBatchBytes = 64 << 10
+
+// ContentModified returns the tracked paths whose content on disk is not the
+// blob the index records, read from `git ls-files -s -z` output in lsStage.
+// `git status` answers from the cached stat data of the index entries and
+// reads the file only for an entry that cannot be told apart by it; a file
+// rewritten with the same size and the recorded timestamps (or a lying
+// fsmonitor, whose "unchanged" lets git refresh the index without reading the
+// file) matches its entry and is called clean (racy-git, "Racy Git": only an
+// entry whose mtime is not older than the index's is compared by content).
+// So no cached stat is trusted here, and the index is not written:
+//
+//   - a regular file is hashed by `git hash-object -- <paths>`, which reads the
+//     file and applies the clean filters, the attributes and core.autocrlf as
+//     git add would (git-hash-object(1): filters are skipped only with
+//     --no-filters), then compared with the entry's object id;
+//   - a symlink is compared as git stores it, the blob of its target text,
+//     hashed here with the repository's own algorithm (40 hex digits: SHA-1,
+//     64: SHA-256);
+//   - a path that is missing, or is no longer of the recorded kind, is modified;
+//   - a gitlink (mode 160000) is left to `git status --ignore-submodules=none`;
+//     an unmerged entry (stage > 0) is modified.
+//
+// A mode change is not a content change and stays with git status, which
+// compares the executable bit whatever the timestamps. An error is returned
+// when git cannot hash a file or the index is larger than MaxTracked.
+func ContentModified(dir string, run Runner, lsStage string) ([]string, error) {
+	var modified, batch []string
+	var batchOID []string
+	batchBytes := 0
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		out, err := ok(run, "hash-object", append([]string{"hash-object", "--"}, batch...))
+		if err != nil {
+			return err
+		}
+		ids := strings.Split(strings.TrimSuffix(out, "\n"), "\n")
+		if len(ids) != len(batch) {
+			return fmt.Errorf("git hash-object answered %d ids for %d paths", len(ids), len(batch))
+		}
+		for i, id := range ids {
+			if strings.TrimSpace(id) != batchOID[i] {
+				modified = append(modified, batch[i])
+			}
+		}
+		batch, batchOID, batchBytes = batch[:0], batchOID[:0], 0
+		return nil
+	}
+	n := 0
+	for _, rec := range strings.Split(lsStage, "\x00") {
+		if rec == "" {
+			continue
+		}
+		if n++; n > MaxTracked {
+			return nil, fmt.Errorf("more than %d tracked paths: not compared", MaxTracked)
+		}
+		meta, path, found := strings.Cut(rec, "\t")
+		f := strings.Fields(meta)
+		if !found || len(f) != 3 || path == "" {
+			return nil, fmt.Errorf("unreadable ls-files -s record %q", rec)
+		}
+		mode, oid, stage := f[0], f[1], f[2]
+		if stage != "0" {
+			modified = append(modified, path)
+			continue
+		}
+		full := filepath.Join(dir, filepath.FromSlash(path))
+		fi, err := os.Lstat(full)
+		switch {
+		case mode == "160000":
+			continue
+		case err != nil:
+			modified = append(modified, path)
+		case mode == "120000":
+			if fi.Mode()&os.ModeSymlink == 0 {
+				modified = append(modified, path)
+				continue
+			}
+			target, err := os.Readlink(full)
+			if err != nil {
+				modified = append(modified, path)
+				continue
+			}
+			id, err := blobID(len(oid), []byte(target))
+			if err != nil {
+				return nil, err
+			}
+			if id != oid {
+				modified = append(modified, path)
+			}
+		case !fi.Mode().IsRegular():
+			modified = append(modified, path)
+		default:
+			batch = append(batch, path)
+			batchOID = append(batchOID, oid)
+			if batchBytes += len(path) + 1; batchBytes >= maxBatchBytes {
+				if err := flush(); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return modified, nil
+}
+
+// blobID is the object id git gives a blob holding data: a hash of
+// "blob <size>\x00<data>", SHA-1 for a 40-digit id, SHA-256 for 64.
+func blobID(hexLen int, data []byte) (string, error) {
+	var h hash.Hash
+	switch hexLen {
+	case 40:
+		h = sha1.New()
+	case 64:
+		h = sha256.New()
+	default:
+		return "", fmt.Errorf("object id of %d digits: neither SHA-1 nor SHA-256", hexLen)
+	}
+	fmt.Fprintf(h, "blob %d\x00", len(data))
+	h.Write(data)
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
 // Env returns environ without the GIT_ variables that redirect git to another
 // repository or configuration; GIT_EXEC_PATH only locates git's own programs.
 func Env(environ []string) []string {
@@ -131,6 +281,7 @@ func Run(dir string, args ...string) (string, int, error) {
 	c := Command(dir, args...)
 	cc := exec.CommandContext(ctx, c.Path, c.Args[1:]...)
 	cc.Env = c.Env
+	cc.WaitDelay = WaitDelay
 	b, err := cc.Output()
 	if ctx.Err() != nil {
 		return "", 0, fmt.Errorf("git %s: %w", strings.Join(args, " "), ctx.Err())
@@ -150,10 +301,13 @@ type Report struct {
 	Changed   int // tracked paths differing from HEAD or the index, per git status
 	Hidden    int // tracked paths marked skip-worktree/assume-unchanged, or not plainly cached
 	Untracked int // untracked paths outside AllowedUntracked, whatever excludes them
+	Modified  int // tracked paths whose content on disk is not the indexed blob, whatever their cached stat says
 }
 
-// Clean is true only when all three counts are zero.
-func (r Report) Clean() bool { return r.Changed == 0 && r.Hidden == 0 && r.Untracked == 0 }
+// Clean is true only when all four counts are zero.
+func (r Report) Clean() bool {
+	return r.Changed == 0 && r.Hidden == 0 && r.Untracked == 0 && r.Modified == 0
+}
 
 // SameDir reports whether a and b name the same directory once symlinks are
 // resolved; a path that cannot be resolved is an error.
@@ -200,6 +354,15 @@ func Check(dir string, run Runner) (Report, error) {
 		return r, err
 	}
 	r.Hidden = len(Hidden(ls))
+	stage, err := ok(run, "ls-files -s", LsStageArgs)
+	if err != nil {
+		return r, err
+	}
+	mod, err := ContentModified(dir, run, stage)
+	if err != nil {
+		return r, err
+	}
+	r.Modified = len(mod)
 	un, err := ok(run, "ls-files --others", UntrackedArgs)
 	if err != nil {
 		return r, err

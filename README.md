@@ -289,8 +289,13 @@ worktree (`core.worktree` or a subdirectory is refused). A
 tracked file marked `git update-index --skip-worktree` or `--assume-unchanged` is
 invisible to `git status`, so the stamp (and the log's `worktree:` line) reads `git
 ls-files -v` too and counts any such file as dirty; a sparse checkout therefore
-stamps dirty. git runs without `core.fsmonitor` or the untracked cache and with the
-`GIT_*` environment scrubbed. `dmgstamp` and `pinldflags` refuse a symlink as
+stamps dirty. A tracked file is never taken as clean on its cached stat data
+either (a same-size rewrite that a stat-trusting `git status` misses, e.g. after a
+`core.fsmonitor` that said "unchanged"): its content is hashed, with the clean
+filters, and compared with the indexed blob (symlinks by their target text; the
+index is not written). git runs without `core.fsmonitor` or the untracked cache and
+with the `GIT_*` environment scrubbed, and a git whose output pipe is held open
+after the 2-minute timeout is abandoned five seconds later. `dmgstamp` and `pinldflags` refuse a symlink as
 `--out` / `--config-out`.
 
 **Residual risk.** Without a code signature there is nothing to check the

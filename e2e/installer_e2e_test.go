@@ -59,6 +59,32 @@ func sha256File(t *testing.T, p string) string {
 	return hex.EncodeToString(s[:])
 }
 
+// pinFromDMG mounts dmg read-only, with no Finder window, at mnt (a durable
+// directory under the log directory), reads the helper.pin of the installer it
+// carries, and detaches. from names where the pin was read.
+func pinFromDMG(t *testing.T, dmg, mnt string) (pin []byte, from string, err error) {
+	t.Helper()
+	if err := os.MkdirAll(mnt, 0o755); err != nil {
+		return nil, "", err
+	}
+	if x := host(t, mnt, 5*time.Minute, nil, "hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mnt, dmg); !x.ok() {
+		return nil, "", fmt.Errorf("hdiutil attach: %s", x)
+	}
+	defer func() {
+		if x := host(t, mnt, time.Minute, nil, "hdiutil", "detach", mnt); !x.ok() {
+			if y := host(t, mnt, time.Minute, nil, "hdiutil", "detach", "-force", mnt); !y.ok() && err == nil {
+				err = fmt.Errorf("hdiutil detach %s: %s", mnt, y)
+			}
+		}
+	}()
+	p := filepath.Join(mnt, "Claimward Installer.app", "Contents", "Resources", "helper.pin")
+	b, rerr := os.ReadFile(p)
+	if rerr != nil {
+		return nil, "", rerr
+	}
+	return b, "the DMG under test, " + dmg + " (mounted read-only at " + mnt + ": Claimward Installer.app/Contents/Resources/helper.pin)", nil
+}
+
 func TestInstallerE2E(t *testing.T) {
 	root := repoRoot(t)
 	r := &report{t: t}
@@ -79,12 +105,15 @@ func TestInstallerE2E(t *testing.T) {
 	}
 	stamp := time.Now().Format("20060102-150405")
 
-	// pin: the same ldflags the installer binary of the DMG was built with.
-	pinB, err := os.ReadFile(filepath.Join(root, "dist", "Claimward Installer.app", "Contents", "Resources", "helper.pin"))
+	// pin: the same ldflags the installer binary of the DMG under test was built
+	// with, read from that DMG: builds are not reproducible across machines, so a
+	// pin read from the local dist/ is the wrong one for a DMG built elsewhere.
+	pinB, pinFrom, err := pinFromDMG(t, dmg, filepath.Join(logdir, "pin-"+stamp))
 	if err != nil {
-		r.fatalf("read helper.pin (run `task dmg:installer`): %v", err)
+		r.fatalf("read helper.pin from the DMG %s: %v", dmg, err)
 	}
 	pin := strings.TrimSpace(string(pinB))
+	r.logf("pin source: %s", pinFrom)
 
 	// The same scrubbed git (no inherited GIT_* variables, no fsmonitor) as the
 	// worktree check, so the logged HEAD is the one of the directory under test.
