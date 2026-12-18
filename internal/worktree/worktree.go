@@ -533,6 +533,24 @@ func check(dir string, run Runner, depth int) (Report, error) {
 	return r, nil
 }
 
+// isDotGit reports whether git treats the name as a `.git` entry on a case
+// insensitive or normalising filesystem (APFS, HFS+, NTFS): a case variant, one
+// with the ignorable code points HFS+ drops (git's is_hfs_dotgit, utf8.c), or
+// the NTFS short name git~1. Git skips such an entry, so ls-files never sees it.
+// The test is deliberately wider than git's, and whatever the setting of
+// core.ignoreCase: a false positive only makes a tree dirty.
+func isDotGit(name string) bool {
+	s := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 0x200c && r <= 0x200f, r >= 0x202a && r <= 0x202e,
+			r >= 0x206a && r <= 0x206f, r == 0xfeff:
+			return -1
+		}
+		return r
+	}, name)
+	return strings.EqualFold(s, ".git") || strings.EqualFold(s, "git~1")
+}
+
 // Odd walks the worktree with lstat, never following a symlink, and returns
 // what `git ls-files --others` does not report and no commit can hold: a FIFO,
 // device or socket, and a `.git` entry of any kind below the top (the top .git
@@ -552,10 +570,12 @@ func Odd(dir string, tree []Entry) ([]string, error) {
 	walk = func(rel string) error {
 		ents, err := os.ReadDir(filepath.Join(dir, filepath.FromSlash(rel)))
 		if err != nil {
-			return err
+			return fmt.Errorf("worktree directory %q not readable: %w", rel, err)
 		}
 		for _, de := range ents {
 			name := de.Name()
+			// The top .git is git's own and, on a case-insensitive filesystem, a
+			// case variant of it cannot coexist with it: the exact name is enough.
 			if rel == "" && name == ".git" {
 				continue
 			}
@@ -564,9 +584,9 @@ func Odd(dir string, tree []Entry) ([]string, error) {
 				p = rel + "/" + name
 			}
 			if seen++; seen > MaxTracked {
-				return fmt.Errorf("more than %d entries in the worktree: not walked", MaxTracked)
+				return fmt.Errorf("more than %d entries in the worktree (at %q): not walked", MaxTracked, p)
 			}
-			if name == ".git" {
+			if isDotGit(name) {
 				odd = append(odd, p)
 				continue
 			}

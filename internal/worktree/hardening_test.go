@@ -3,6 +3,8 @@
 package worktree
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -117,6 +119,11 @@ func TestOddEntriesAreDirty(t *testing.T) {
 		"regular file named .git in sub": func(t *testing.T, d string) { write(t, d, "sub/.git", "gitdir: /x") },
 		"directory named .git in sub":    func(t *testing.T, d string) { _ = os.MkdirAll(filepath.Join(d, "sub", ".git"), 0o755) },
 		"symlink named .git in sub":      func(t *testing.T, d string) { _ = os.Symlink("f", filepath.Join(d, "sub", ".git")) },
+		"regular file named .GIT in sub": func(t *testing.T, d string) { write(t, d, "sub/.GIT", "gitdir: /x") },
+		"file under .GIT in sub":         func(t *testing.T, d string) { writeDeep(t, d, "sub/.GIT/evil.go", "x") },
+		"file deep under new/.Git":       func(t *testing.T, d string) { writeDeep(t, d, "new/.Git/deep/evil.go", "x") },
+		"ignorable code point in .git":   func(t *testing.T, d string) { writeDeep(t, d, "sub/.g\u200cit/evil.go", "x") },
+		"NTFS short name git~1":          func(t *testing.T, d string) { writeDeep(t, d, "sub/GIT~1/evil.go", "x") },
 		"FIFO inside an untracked directory": func(t *testing.T, d string) {
 			_ = os.Mkdir(filepath.Join(d, "u"), 0o755)
 			mkfifo(t, filepath.Join(d, "u", "p"))
@@ -162,8 +169,8 @@ func TestOddWalk(t *testing.T) {
 	old := MaxTracked
 	MaxTracked = 2
 	defer func() { MaxTracked = old }()
-	if _, err := Odd(d, nil); err == nil {
-		t.Error("Odd over more than MaxTracked entries is not an error")
+	if _, err := Odd(d, nil); err == nil || !strings.Contains(err.Error(), "more than 2 entries") || !strings.Contains(err.Error(), `(at "`) {
+		t.Errorf("Odd over more than MaxTracked entries: error = %v", err)
 	}
 	MaxTracked = old
 	if os.Getuid() != 0 {
@@ -171,8 +178,9 @@ func TestOddWalk(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer func() { _ = os.Chmod(filepath.Join(d, "a", "b"), 0o755) }()
-		if _, err := Odd(d, nil); err == nil {
-			t.Error("an unreadable directory is not an error")
+		_, err := Odd(d, nil)
+		if err == nil || !strings.Contains(err.Error(), "a/b") || !errors.Is(err, fs.ErrPermission) {
+			t.Errorf("an unreadable directory: error = %v; want one naming a/b wrapping ErrPermission", err)
 		}
 	}
 }
@@ -193,5 +201,27 @@ func TestCheckFailsOnAnUnreadableDirectory(t *testing.T) {
 	none := answer{}
 	if r, err := Check(d, fake(d, nil, none, none, none)); err == nil {
 		t.Errorf("Check = %+v, nil; want an error", r)
+	}
+}
+
+// writeDeep writes a file, creating its directories.
+func writeDeep(t *testing.T, d, rel, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(d, rel)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, d, rel, body)
+}
+
+func TestIsDotGit(t *testing.T) {
+	for name, want := range map[string]bool{
+		".git": true, ".GIT": true, ".Git": true, ".g\u200cit": true, ".\ufeffgit": true,
+		"GIT~1": true, "git~1": true,
+		".gitignore": false, ".gitx": false, "git": false, "git~2": false, ".gi": false, "": false,
+		".g\u00e9it": false,
+	} {
+		if got := isDotGit(name); got != want {
+			t.Errorf("isDotGit(%q) = %v, want %v", name, got, want)
+		}
 	}
 }
