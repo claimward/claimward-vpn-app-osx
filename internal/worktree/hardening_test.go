@@ -176,3 +176,22 @@ func TestOddWalk(t *testing.T) {
 		}
 	}
 }
+
+// A directory that cannot be read is an error of Check, never a clean answer.
+func TestCheckFailsOnAnUnreadableDirectory(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every directory")
+	}
+	d := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(d, "a", "b"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(d, "a", "b"), 0); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(filepath.Join(d, "a", "b"), 0o755) }()
+	none := answer{}
+	if r, err := Check(d, fake(d, nil, none, none, none)); err == nil {
+		t.Errorf("Check = %+v, nil; want an error", r)
+	}
+}

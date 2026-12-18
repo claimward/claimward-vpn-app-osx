@@ -173,7 +173,9 @@ func splitRecords(out string, what string, fields int, oidAt, stageAt int) ([]En
 		}
 		meta, path, found := strings.Cut(rec, "\t")
 		f := strings.Fields(meta)
-		if !found || len(f) != fields || path == "" {
+		n := len(f)
+		f = append(f, "", "", "") // so that the indexing below cannot panic: the guard is what refuses
+		if !found || n != fields || path == "" {
 			return nil, fmt.Errorf("unreadable %s record %q", what, rec)
 		}
 		e := Entry{Mode: f[0], OID: f[oidAt], Stage: "0", Path: path}
@@ -277,8 +279,10 @@ func contentModified(dir string, run Runner, tree []Entry, depth int) ([]string,
 		if len(ids) != len(batch) {
 			return fmt.Errorf("git hash-object answered %d ids for %d paths", len(ids), len(batch))
 		}
-		for i, id := range ids {
-			if strings.TrimSpace(id) != batchOID[i] {
+		// padded so that a wrong count reads as a difference, never as a panic: the guard above is what refuses
+		ids = append(ids, make([]string, len(batch))...)
+		for i := range batch {
+			if strings.TrimSpace(ids[i]) != batchOID[i] {
 				modified = append(modified, batch[i])
 			}
 		}

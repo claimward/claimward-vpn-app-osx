@@ -281,12 +281,14 @@ func TestHidden(t *testing.T) {
 // <stage>\t<path>` (index) is an error, never skipped.
 func TestUnreadableRecordsAreErrors(t *testing.T) {
 	for name, rec := range map[string]string{
-		"no tab":         "100644 blob " + zeroID + " a\x00",
-		"two fields":     "100644 " + zeroID + "\ta\x00",
-		"four fields":    "100644 blob " + zeroID + " x\ta\x00",
-		"empty path":     "100644 blob " + zeroID + "\t\x00",
-		"status format":  " M a\x00",
-		"missing fields": "\ta\x00",
+		"no tab":               "100644 blob " + zeroID + " a\x00",
+		"two fields":           "100644 " + zeroID + "\ta\x00",
+		"four fields":          "100644 blob " + zeroID + " x\ta\x00",
+		"empty path":           "100644 blob " + zeroID + "\t\x00",
+		"status format":        " M a\x00",
+		"missing fields":       "\ta\x00",
+		"no tab, three fields": "100644 blob " + zeroID + "\x00",
+		"tab, empty meta":      "\tx\x00",
 	} {
 		if _, err := ParseTree(rec); err == nil || !strings.Contains(err.Error(), "unreadable") {
 			t.Errorf("ParseTree %s: error = %v", name, err)
@@ -295,6 +297,8 @@ func TestUnreadableRecordsAreErrors(t *testing.T) {
 	for name, rec := range map[string]string{
 		"no stage":    "100644 " + zeroID + "\ta\x00",
 		"four fields": "100644 " + zeroID + " 0 x\ta\x00",
+		"no tab":      "100644 " + zeroID + " 0\x00",
+		"empty path":  "100644 " + zeroID + " 0\t\x00",
 	} {
 		if _, err := ParseStage(rec); err == nil || !strings.Contains(err.Error(), "unreadable") {
 			t.Errorf("ParseStage %s: error = %v", name, err)
