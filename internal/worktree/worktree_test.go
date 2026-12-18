@@ -270,3 +270,77 @@ func TestHidden(t *testing.T) {
 		})
 	}
 }
+
+// A record that is not `<mode> <type> <oid>\t<path>` (tree) or `<mode> <oid>
+// <stage>\t<path>` (index) is an error, never skipped.
+func TestUnreadableRecordsAreErrors(t *testing.T) {
+	for name, rec := range map[string]string{
+		"no tab":         "100644 blob " + zeroID + " a\x00",
+		"two fields":     "100644 " + zeroID + "\ta\x00",
+		"four fields":    "100644 blob " + zeroID + " x\ta\x00",
+		"empty path":     "100644 blob " + zeroID + "\t\x00",
+		"status format":  " M a\x00",
+		"missing fields": "\ta\x00",
+	} {
+		if _, err := ParseTree(rec); err == nil || !strings.Contains(err.Error(), "unreadable") {
+			t.Errorf("ParseTree %s: error = %v", name, err)
+		}
+	}
+	for name, rec := range map[string]string{
+		"no stage":    "100644 " + zeroID + "\ta\x00",
+		"four fields": "100644 " + zeroID + " 0 x\ta\x00",
+	} {
+		if _, err := ParseStage(rec); err == nil || !strings.Contains(err.Error(), "unreadable") {
+			t.Errorf("ParseStage %s: error = %v", name, err)
+		}
+	}
+}
+
+// The index listing and the content comparison are read too: a failure of
+// either is an error, and so is a hash-object that answers the wrong number of
+// ids (a short answer must not leave a path unchecked).
+func TestCheckIndexAndHashFailuresAreErrors(t *testing.T) {
+	d := t.TempDir()
+	for _, n := range []string{"a", "b"} {
+		if err := os.WriteFile(filepath.Join(d, n), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tree := "100644 blob " + zeroID + "\ta\x00100644 blob " + zeroID + "\tb\x00"
+	good := "100644 " + zeroID + " 0\ta\x00100644 " + zeroID + " 0\tb\x00"
+	run := func(stage, hash answer) Runner {
+		return func(args ...string) (string, int, error) {
+			switch args[0] {
+			case "rev-parse":
+				return d + "\n", 0, nil
+			case "ls-tree":
+				return tree, 0, nil
+			case "hash-object":
+				return hash.out, hash.code, hash.err
+			}
+			for _, x := range args {
+				if x == "-s" {
+					return stage.out, stage.code, stage.err
+				}
+			}
+			return "", 0, nil
+		}
+	}
+	for name, tc := range map[string]struct {
+		run  Runner
+		want string
+	}{
+		"stage exit":   {run(answer{code: 128}, answer{out: zeroID + "\n"}), "git ls-files -s exited 128"},
+		"stage run":    {run(answer{err: errors.New("cannot run")}, answer{out: zeroID + "\n"}), "git ls-files -s: cannot run"},
+		"stage syntax": {run(answer{out: "garbage\x00"}, answer{out: zeroID + "\n"}), "unreadable"},
+		"hash exit":    {run(answer{out: good}, answer{code: 128}), "git hash-object exited 128"},
+		"hash short":   {run(answer{out: good}, answer{out: zeroID + "\n"}), "answered 1 ids for 2 paths"},
+		"hash long":    {run(answer{out: good}, answer{out: zeroID + "\n" + zeroID + "\n" + zeroID + "\n"}), "answered 3 ids for 2 paths"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Check(d, tc.run); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v; want one containing %q", err, tc.want)
+			}
+		})
+	}
+}
