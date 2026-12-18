@@ -7,13 +7,12 @@
 //
 // Run with `task e2e:installer` (builds the DMG first). Environment:
 //
-//	E2E_DMG             DMG to test (default ../dist/Claimward-Installer.dmg)
+//	E2E_DMG             DMG to test (default ../dist/Claimward-Installer.dmg);
+//	                    its build stamp <DMG>.head is required, as for the default
 //	E2E_LOGDIR          where binaries and the VM console log go
 package e2e
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
@@ -23,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/claimward/claimward-vpn-app-osx/internal/pinflags"
 	"github.com/claimward/claimward-vpn-app-osx/internal/worktree"
 )
 
@@ -49,14 +49,33 @@ func repoRoot(t *testing.T) string {
 	return d
 }
 
-func sha256File(t *testing.T, p string) string {
+// pinFromDMG mounts dmg read-only, with no Finder window, at mnt (a durable
+// directory under the log directory), reads the helper.pin of the installer it
+// carries, and detaches. from names where the pin was read.
+func pinFromDMG(t *testing.T, dmg, mnt string) (pin []byte, from string, err error) {
 	t.Helper()
-	b, err := os.ReadFile(p)
-	if err != nil {
-		t.Fatalf("read %s: %v", p, err)
+	if err := os.MkdirAll(mnt, 0o755); err != nil {
+		return nil, "", err
 	}
-	s := sha256.Sum256(b)
-	return hex.EncodeToString(s[:])
+	if x := host(t, mnt, 5*time.Minute, nil, "hdiutil", "attach", "-readonly", "-nobrowse", "-mountpoint", mnt, dmg); !x.ok() {
+		_ = os.Remove(mnt) // nothing is mounted: do not leave the empty directory
+		return nil, "", fmt.Errorf("hdiutil attach: %s", x)
+	}
+	defer func() {
+		if x := host(t, mnt, time.Minute, nil, "hdiutil", "detach", mnt); !x.ok() {
+			if y := host(t, mnt, time.Minute, nil, "hdiutil", "detach", "-force", mnt); !y.ok() && err == nil {
+				err = fmt.Errorf("hdiutil detach %s: %s", mnt, y)
+			}
+		}
+		// An empty mount point left behind is clutter; os.Remove refuses a
+		// directory that is still a mounted volume's root with content.
+		_ = os.Remove(mnt)
+	}()
+	b, rerr := pinflags.ReadFileIn(mnt, "Claimward Installer.app", "Contents", "Resources", "helper.pin")
+	if rerr != nil {
+		return nil, "", rerr
+	}
+	return b, "the DMG under test, " + dmg + " (mounted read-only at " + mnt + ": Claimward Installer.app/Contents/Resources/helper.pin)", nil
 }
 
 func TestInstallerE2E(t *testing.T) {
@@ -79,13 +98,6 @@ func TestInstallerE2E(t *testing.T) {
 	}
 	stamp := time.Now().Format("20060102-150405")
 
-	// pin: the same ldflags the installer binary of the DMG was built with.
-	pinB, err := os.ReadFile(filepath.Join(root, "dist", "Claimward Installer.app", "Contents", "Resources", "helper.pin"))
-	if err != nil {
-		r.fatalf("read helper.pin (run `task dmg:installer`): %v", err)
-	}
-	pin := strings.TrimSpace(string(pinB))
-
 	// The same scrubbed git (no inherited GIT_* variables, no fsmonitor) as the
 	// worktree check, so the logged HEAD is the one of the directory under test.
 	gitHere := func(args ...string) (string, int, error) { return worktree.Run(root, args...) }
@@ -100,18 +112,44 @@ func TestInstallerE2E(t *testing.T) {
 	r.logf("DMG source: %s", dmgFrom)
 	r.logf("tart: %s", strings.TrimSpace(tv.out))
 	r.logf("image: %s", pinnedImage)
-	hostSum := sha256File(t, dmg)
-	r.logf("DMG: %s sha256=%s", dmg, hostSum)
-	if os.Getenv("E2E_DMG") == "" {
-		stamp, _ := os.ReadFile(defaultDMG + ".head")
-		msg, ok := dmgBuild(string(stamp), strings.TrimSpace(headOut), hostSum)
-		r.logf("DMG build: %s", msg)
-		if !ok {
-			r.fatalf("the default DMG is not shown to be built from a clean HEAD: %s", msg)
-		}
-	} else {
-		r.logf("DMG build: not checked (E2E_DMG override)")
+	// The DMG is read once into a private directory (mode 0700, under the
+	// durable log directory) and every later step (digest, mount, guest copy)
+	// uses that copy only, so a file replaced in place after the digest was
+	// taken is never the one mounted.
+	origDMG := dmg
+	copyDir := filepath.Join(logdir, "dmg-"+stamp)
+	dmg, hostSum, err := privateCopy(origDMG, copyDir)
+	if err != nil {
+		r.fatalf("copy the DMG %s to a private directory: %v", origDMG, err)
 	}
+	defer os.RemoveAll(copyDir) // the copy is of no use after the run
+	r.logf("DMG: %s (private copy %s) sha256=%s", origDMG, dmg, hostSum)
+	// The build stamp sits next to the DMG that was named, default or override:
+	// an override is held to the same digest and HEAD check before it is mounted.
+	stampBytes, _ := os.ReadFile(origDMG + ".head")
+	msg, built := dmgBuild(string(stampBytes), strings.TrimSpace(headOut), hostSum)
+	r.logf("DMG build: %s", msg)
+	if !built {
+		r.fatalf("the DMG %s is not shown to be built from a clean HEAD: %s", origDMG, msg)
+	}
+
+	// pin: the same ldflags the installer binary of the DMG under test was built
+	// with, read from that DMG (builds are not reproducible across machines, so a
+	// pin read from the local dist/ is the wrong one for a DMG built elsewhere).
+	// The private copy of the DMG is mounted only after its digest and stamp
+	// were checked above (default and E2E_DMG alike), and the pin is used, or
+	// even logged, only once it is exactly the flags cmd/pinldflags writes:
+	// -ldflags accepts -o and -extld, so a pin from a DMG built elsewhere is
+	// otherwise code execution on this host.
+	pinB, pinFrom, err := pinFromDMG(t, dmg, filepath.Join(logdir, "pin-"+stamp))
+	if err != nil {
+		r.fatalf("read helper.pin from the DMG %s: %v", dmg, err)
+	}
+	pin, err := pinflags.Validate(strings.TrimSpace(string(pinB)))
+	if err != nil {
+		r.fatalf("the DMG %s: %v", dmg, err)
+	}
+	r.logf("pin source: %s", pinFrom)
 	r.logf("pin ldflags: %s", pin)
 
 	// --- host builds: GUI back-end test binary (with the pin) and the probe --

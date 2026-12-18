@@ -7,8 +7,9 @@
 //
 //	dmgstamp --dmg dist/Claimward-Installer.dmg --out dist/Claimward-Installer.dmg.head
 //
-// A git that fails is an error and no stamp is written: a failed `git status`
-// is never read as a clean worktree. "clean" is sampled when the stamp is
+// A git that fails is an error and no stamp is written: a failed git call
+// is never read as a clean worktree, and `git status` is never run (it trusts
+// the index's cache-tree and runs clean filters): see internal/worktree. "clean" is sampled when the stamp is
 // written. Untracked files are listed with no exclusion source at all (no
 // .gitignore, .git/info/exclude or core.excludesFile), so none can hide itself or
 // a neighbour: any untracked file outside bin/, dist/ and .task/ makes the stamp
@@ -81,9 +82,9 @@ func newRootCmd(git gitRun) *cobra.Command {
 	return cmd
 }
 
-// state is "clean" only when git status answered (exit 0) with no output AND
-// no tracked file is marked skip-worktree or assume-unchanged, which git status
-// does not report; any such file makes it "dirty".
+// state is "clean" only when the HEAD-tree comparison answered with no difference AND
+// no tracked file is marked skip-worktree or assume-unchanged (a status ignores
+// the content of such a file); any such file makes it "dirty".
 func state(git gitRun) (string, error) {
 	wd, err := getwd()
 	if err != nil {

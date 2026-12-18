@@ -16,16 +16,21 @@ import (
 func TestEnv(t *testing.T) {
 	in := []string{"PATH=/bin", "GIT_DIR=/x", "GIT_WORK_TREE=/y", "GIT_INDEX_FILE=/i", "GIT_OBJECT_DIRECTORY=/o",
 		"GIT_COMMON_DIR=/c", "GIT_CONFIG_COUNT=1", "GIT_CONFIG_GLOBAL=/g", "GIT_CEILING_DIRECTORIES=/", "GIT_EXEC_PATH=/e", "HOME=/h", "MYGIT_DIR=z"}
-	want := []string{"PATH=/bin", "GIT_EXEC_PATH=/e", "HOME=/h", "MYGIT_DIR=z"}
+	want := []string{"PATH=/bin", "GIT_EXEC_PATH=/e", "HOME=/h", "MYGIT_DIR=z", "GIT_NO_LAZY_FETCH=1"}
 	if got := Env(in); !reflect.DeepEqual(got, want) {
 		t.Errorf("Env = %q, want %q", got, want)
+	}
+	// An inherited GIT_NO_LAZY_FETCH=0 must not re-enable the lazy fetch.
+	got := Env([]string{"GIT_NO_LAZY_FETCH=0", "PATH=/bin"})
+	if want := []string{"PATH=/bin", "GIT_NO_LAZY_FETCH=1"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("Env with GIT_NO_LAZY_FETCH=0 = %q, want %q", got, want)
 	}
 }
 
 func TestCommand(t *testing.T) {
 	t.Setenv("GIT_DIR", "/elsewhere")
 	c := Command("/some/dir", "status")
-	want := []string{"git", "-C", "/some/dir", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "status"}
+	want := []string{"git", "--no-replace-objects", "--no-lazy-fetch", "-C", "/some/dir", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.commitGraph=false", "-c", "core.fileMode=true", "status"}
 	if !reflect.DeepEqual(c.Args, want) {
 		t.Errorf("Args = %q, want %q", c.Args, want)
 	}
@@ -47,6 +52,8 @@ type answer struct {
 
 // fake answers by the first argument and, for ls-files, by --others. The
 // toplevel it reports is the directory of the test, unless top says otherwise.
+// `status` is the answer of `git ls-tree` (the committed tree); the index
+// (ls-files -s) is empty.
 func fake(dir string, top *answer, status, ls, others answer) Runner {
 	return func(args ...string) (string, int, error) {
 		if args[0] == "rev-parse" {
@@ -62,11 +69,16 @@ func fake(dir string, top *answer, status, ls, others answer) Runner {
 				if x == "--others" {
 					a = others
 				}
+				if x == "-s" {
+					return "", 0, nil // no entry to compare with the disk
+				}
 			}
 		}
 		return a.out, a.code, a.err
 	}
 }
+
+var zeroID = strings.Repeat("0", 40)
 
 func TestCheck(t *testing.T) {
 	none := answer{}
@@ -75,11 +87,12 @@ func TestCheck(t *testing.T) {
 		run  Runner
 		want Report
 	}{
-		"clean":      {fake(d, nil, none, answer{out: "H a\x00H b\x00"}, none), Report{}},
-		"changed":    {fake(d, nil, answer{out: " M a\n D b\n"}, none, none), Report{Changed: 2}},
-		"hidden":     {fake(d, nil, none, answer{out: "H a\x00S b\x00h c\x00"}, none), Report{Hidden: 2}},
-		"untracked":  {fake(d, nil, none, none, answer{out: "x.go\x00y.go\x00"}), Report{Untracked: 2}},
-		"blank line": {fake(d, nil, answer{out: " M a\n\n"}, none, none), Report{Changed: 1}},
+		"clean": {fake(d, nil, none, answer{out: "H a\x00H b\x00"}, none), Report{}},
+		// HEAD has two files the (empty) index and the disk lack.
+		"changed":      {fake(d, nil, answer{out: "100644 blob " + zeroID + "\ta\x00100644 blob " + zeroID + "\tb\x00"}, none, none), Report{Changed: 2, Modified: 2}},
+		"hidden":       {fake(d, nil, none, answer{out: "H a\x00S b\x00h c\x00"}, none), Report{Hidden: 2}},
+		"untracked":    {fake(d, nil, none, none, answer{out: "x.go\x00y.go\x00"}), Report{Untracked: 2}},
+		"empty record": {fake(d, nil, answer{out: "\x00"}, none, none), Report{}},
 		// Build outputs are allowed, whatever is in them; a lookalike is not.
 		"build outputs": {fake(d, nil, none, none, answer{out: "bin/app\x00dist/x/y.dmg\x00.task/c/z\x00"}), Report{}},
 		"lookalikes":    {fake(d, nil, none, none, answer{out: "bin\x00dist.go\x00src/dist/x\x00.tasks/a\x00xbin/a\x00"}), Report{Untracked: 5}},
@@ -97,7 +110,7 @@ func TestCheck(t *testing.T) {
 }
 
 func TestReportCleanNeedsAllThree(t *testing.T) {
-	for _, r := range []Report{{Changed: 1}, {Hidden: 1}, {Untracked: 1}} {
+	for _, r := range []Report{{Changed: 1}, {Hidden: 1}, {Untracked: 1}, {Modified: 1}} {
 		if r.Clean() {
 			t.Errorf("%+v is clean", r)
 		}
@@ -116,8 +129,9 @@ func TestCheckFailuresAreErrors(t *testing.T) {
 		run  Runner
 		want string
 	}{
-		"status exit": {fake(d, nil, bad, ok, ok), "git status exited 128"},
-		"status run":  {fake(d, nil, boom, ok, ok), "git status: cannot run"},
+		"tree exit":   {fake(d, nil, bad, ok, ok), "git ls-tree exited 128"},
+		"tree run":    {fake(d, nil, boom, ok, ok), "git ls-tree: cannot run"},
+		"tree syntax": {fake(d, nil, answer{out: "garbage\x00"}, ok, ok), "unreadable ls-tree record"},
 		"ls exit":     {fake(d, nil, ok, bad, ok), "git ls-files -v exited 128"},
 		"ls run":      {fake(d, nil, ok, boom, ok), "git ls-files -v: cannot run"},
 		"others exit": {fake(d, nil, ok, ok, bad), "git ls-files --others exited 128"},
@@ -258,6 +272,84 @@ func TestHidden(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			if got := Hidden(tc.out); !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("Hidden(%q) = %q, want %q", tc.out, got, tc.want)
+			}
+		})
+	}
+}
+
+// A record that is not `<mode> <type> <oid>\t<path>` (tree) or `<mode> <oid>
+// <stage>\t<path>` (index) is an error, never skipped.
+func TestUnreadableRecordsAreErrors(t *testing.T) {
+	for name, rec := range map[string]string{
+		"no tab":               "100644 blob " + zeroID + " a\x00",
+		"two fields":           "100644 " + zeroID + "\ta\x00",
+		"four fields":          "100644 blob " + zeroID + " x\ta\x00",
+		"empty path":           "100644 blob " + zeroID + "\t\x00",
+		"status format":        " M a\x00",
+		"missing fields":       "\ta\x00",
+		"no tab, three fields": "100644 blob " + zeroID + "\x00",
+		"tab, empty meta":      "\tx\x00",
+	} {
+		if _, err := ParseTree(rec); err == nil || !strings.Contains(err.Error(), "unreadable") {
+			t.Errorf("ParseTree %s: error = %v", name, err)
+		}
+	}
+	for name, rec := range map[string]string{
+		"no stage":    "100644 " + zeroID + "\ta\x00",
+		"four fields": "100644 " + zeroID + " 0 x\ta\x00",
+		"no tab":      "100644 " + zeroID + " 0\x00",
+		"empty path":  "100644 " + zeroID + " 0\t\x00",
+	} {
+		if _, err := ParseStage(rec); err == nil || !strings.Contains(err.Error(), "unreadable") {
+			t.Errorf("ParseStage %s: error = %v", name, err)
+		}
+	}
+}
+
+// The index listing and the content comparison are read too: a failure of
+// either is an error, and so is a hash-object that answers the wrong number of
+// ids (a short answer must not leave a path unchecked).
+func TestCheckIndexAndHashFailuresAreErrors(t *testing.T) {
+	d := t.TempDir()
+	for _, n := range []string{"a", "b"} {
+		if err := os.WriteFile(filepath.Join(d, n), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tree := "100644 blob " + zeroID + "\ta\x00100644 blob " + zeroID + "\tb\x00"
+	good := "100644 " + zeroID + " 0\ta\x00100644 " + zeroID + " 0\tb\x00"
+	run := func(stage, hash answer) Runner {
+		return func(args ...string) (string, int, error) {
+			switch args[0] {
+			case "rev-parse":
+				return d + "\n", 0, nil
+			case "ls-tree":
+				return tree, 0, nil
+			case "hash-object":
+				return hash.out, hash.code, hash.err
+			}
+			for _, x := range args {
+				if x == "-s" {
+					return stage.out, stage.code, stage.err
+				}
+			}
+			return "", 0, nil
+		}
+	}
+	for name, tc := range map[string]struct {
+		run  Runner
+		want string
+	}{
+		"stage exit":   {run(answer{code: 128}, answer{out: zeroID + "\n"}), "git ls-files -s exited 128"},
+		"stage run":    {run(answer{err: errors.New("cannot run")}, answer{out: zeroID + "\n"}), "git ls-files -s: cannot run"},
+		"stage syntax": {run(answer{out: "garbage\x00"}, answer{out: zeroID + "\n"}), "unreadable"},
+		"hash exit":    {run(answer{out: good}, answer{code: 128}), "git hash-object exited 128"},
+		"hash short":   {run(answer{out: good}, answer{out: zeroID + "\n"}), "answered 1 ids for 2 paths"},
+		"hash long":    {run(answer{out: good}, answer{out: zeroID + "\n" + zeroID + "\n" + zeroID + "\n"}), "answered 3 ids for 2 paths"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Check(d, tc.run); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("error = %v; want one containing %q", err, tc.want)
 			}
 		})
 	}

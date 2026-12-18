@@ -44,10 +44,18 @@ func fakeGitAll(statusOut string, statusCode int, statusErr error, lsOut string,
 				if a == "--others" {
 					return othersOut, othersCode, othersErr
 				}
+				if a == "-s" {
+					return "", 0, nil // no entry to compare with the disk
+				}
 			}
 			return lsOut, lsCode, lsErr
 		}
-		return statusOut, statusCode, statusErr
+		// The worktree check reads `git ls-tree`: a non-empty statusOut
+		// stands for a HEAD entry the (empty) index lacks, so it is dirty.
+		if statusOut != "" && statusCode == 0 && statusErr == nil {
+			return "100644 blob " + strings.Repeat("1", 40) + "\tmissing.go\x00", 0, nil
+		}
+		return "", statusCode, statusErr
 	}
 }
 
