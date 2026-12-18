@@ -35,7 +35,7 @@ func TestLazyFetchNeverRunsAConfiguredCommand(t *testing.T) {
 	// A caller that leaves GIT_NO_LAZY_FETCH=0 in its environment must not
 	// re-enable the fetch either.
 	t.Setenv("GIT_NO_LAZY_FETCH", "0")
-	r, err := Check(d, func(args ...string) (string, int, error) { return Run(d, args...) })
+	r, err := Check(d)
 	if _, serr := os.Stat(marker); serr == nil {
 		t.Error("remote.origin.uploadpack from .git/config ran inside Check")
 	}
@@ -48,11 +48,9 @@ func TestLazyFetchNeverRunsAConfiguredCommand(t *testing.T) {
 }
 
 // Every command a repository's own configuration, attributes or hooks can name
-// is planted with a marker; none may run during Check. This is the audit of the
-// git calls Check makes (rev-parse --show-toplevel, ls-tree, ls-files -s/-v/
-// --others, hash-object --no-filters): none of them runs hooks, credential
-// helpers, ssh/askpass, textconv, external diff, a pager or an editor, and no
-// transport is started once the lazy fetch is off.
+// is planted with a marker; none may run during Check. Check starts no process
+// at all (see TestNoProcessIsStarted), so this holds by construction; the test
+// keeps it measured.
 func TestNoConfiguredCommandRunsInCheck(t *testing.T) {
 	d := secRepo(t)
 	mark := func(name string) string { return "touch '" + filepath.Join(d, ".git", "RAN-"+name) + "'" }
@@ -190,7 +188,7 @@ func TestCheckFailsOnAnUnreadableDirectory(t *testing.T) {
 	if os.Getuid() == 0 {
 		t.Skip("root reads every directory")
 	}
-	d := t.TempDir()
+	d := secRepo(t)
 	if err := os.MkdirAll(filepath.Join(d, "a", "b"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -198,8 +196,7 @@ func TestCheckFailsOnAnUnreadableDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = os.Chmod(filepath.Join(d, "a", "b"), 0o755) }()
-	none := answer{}
-	if r, err := Check(d, fake(d, nil, none, none, none)); err == nil {
+	if r, err := Check(d); err == nil {
 		t.Errorf("Check = %+v, nil; want an error", r)
 	}
 }

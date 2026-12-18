@@ -98,16 +98,15 @@ func TestInstallerE2E(t *testing.T) {
 	}
 	stamp := time.Now().Format("20060102-150405")
 
-	// The same scrubbed git (no inherited GIT_* variables, no fsmonitor) as the
-	// worktree check, so the logged HEAD is the one of the directory under test.
-	gitHere := func(args ...string) (string, int, error) { return worktree.Run(root, args...) }
-	headOut, headCode, headErr := gitHere("rev-parse", "HEAD")
-	if headErr != nil || headCode != 0 {
-		r.fatalf("git rev-parse HEAD in %s: exit %d, %v", root, headCode, headErr)
+	// The same pure-Go reader as the worktree check, so the logged HEAD is the
+	// one of the directory under test.
+	headOut, headErr := worktree.Head(root)
+	if headErr != nil {
+		r.fatalf("HEAD of %s: %v", root, headErr)
 	}
 	tv := host(t, root, time.Minute, nil, "tart", "--version")
-	r.logf("git HEAD: %s", strings.TrimSpace(headOut))
-	wt, wtErr := worktree.Check(root, gitHere)
+	r.logf("git HEAD: %s", headOut)
+	wt, wtErr := worktree.Check(root)
 	r.logf("worktree: %s", worktreeState(wt, wtErr))
 	r.logf("DMG source: %s", dmgFrom)
 	r.logf("tart: %s", strings.TrimSpace(tv.out))

@@ -284,35 +284,39 @@ overrode the default DMG, and whether the default DMG matches the stamp that
 `task dmg:installer` wrote (`dist/Claimward-Installer.dmg.head`: the HEAD, whether
 git reported a clean worktree when the stamp was written, and the SHA-256 of the
 DMG). A missing, old, foreign, dirty or digest-mismatched stamp stops the run, as
-does a failing git call at build. `E2E_DMG` is held to the same check: its stamp
+does a worktree that cannot be read at build. `E2E_DMG` is held to the same check: its stamp
 `<DMG>.head` is required, and the DMG is copied once into a private directory
 under the log directory, which is the only copy hashed, mounted and sent to the
 guest. "Clean" is sampled once, at the end of the
 build. Untracked files are listed with no exclusion source (a `.gitignore`,
 `.git/info/exclude` and `core.excludesFile` hide nothing), and any outside `bin/`,
 `dist/` and `.task/` counts as dirty; the directory must be the top of its git
-worktree (`core.worktree` or a subdirectory is refused). A
-tracked file marked `git update-index --skip-worktree` or `--assume-unchanged` is
-invisible to a status, so the stamp (and the log's `worktree:` line) reads `git
-ls-files -v` too and counts any such file as dirty; a sparse checkout therefore
-stamps dirty. Cleanliness is never read from `git status`, which trusts the
-index's cached stat data and cache-tree and runs clean filters. It is compared
-with the HEAD tree directly: the mode and blob id of every path come from `git
-ls-tree -r HEAD`, the stage-0 index must list exactly those paths, modes and ids,
-and the raw content of each file on disk is hashed (`git hash-object
---no-filters`: no clean filter or `core.autocrlf` runs, so a filtered or
-CRLF-converted file reads dirty) and compared with HEAD's blob id (symlinks by
-their target text, the executable bit by the HEAD mode, submodules by their
-checked-out commit, and each submodule must itself be a clean worktree; the index
-is not written). The worktree is also walked with `lstat` (no symlink is followed):
-a FIFO, device or socket, and a `.git` entry anywhere below the top, count as
-untracked, because `git ls-files --others` does not list them. git runs without
-`core.fsmonitor`, the untracked cache or the commit-graph, with `core.fileMode=true`, with
-`--no-replace-objects` (a `refs/replace` entry cannot change what HEAD is), with
-`--no-lazy-fetch` and `GIT_NO_LAZY_FETCH=1` (a missing object is an error, never a
-fetch that runs a command from the repository's own configuration), with the
-`GIT_*` environment scrubbed, and with its output bounded to 128 MiB; a git whose
-output pipe is held open after the 2-minute timeout is abandoned five seconds later. `dmgstamp` and `pinldflags` refuse a symlink as
+worktree (`core.worktree` is not followed and a subdirectory is refused).
+Cleanliness is read by a pure-Go reader (`internal/worktree`) that never starts
+`git` or any other process, so no repository configuration (`core.fsmonitor`, a
+clean filter, a promisor remote's `uploadpack`, hooks) can make anything run or
+answer for us; a test fails if `os/exec` or a process-starting call reappears in
+the package. It reads `HEAD` (a loose ref, `packed-refs`, a detached id, or a
+`gitdir:` file for a submodule or linked worktree), the commit and its tree
+recursively, loose and packed objects (deltas included) and the version 2-4
+index, and every object it reads is hashed and compared with the id it was asked
+for, so a forged object database is an error. Replace refs, the commit-graph, the
+untracked cache, fsmonitor and the index's cached stat data are never consulted,
+and a missing object is an error, never a lazy fetch. These are errors too (an
+unread tree is never a clean one): an `objects/info/alternates`, a SHA-256
+repository, the reftable ref backend, a split index, a tree mode git does not
+write, a tree entry named `.git` in any spelling, and an object or index over its
+bound. The stage-0 index must list exactly HEAD's paths, modes and blob ids (a
+staged, intent-to-add, unmerged or removed entry is dirty), and the raw content of
+every tracked file is hashed as a git blob with no clean filter and no
+`core.autocrlf` (a filtered or CRLF-converted file reads dirty) and compared with
+HEAD's blob id (symlinks by their target text, the executable bit by the HEAD
+mode, `core.fileMode` is not read; submodules by their checked-out commit, and
+each submodule must itself be a clean worktree). The index is not written. A
+tracked file marked `--skip-worktree` or `--assume-unchanged` counts as dirty, so
+a sparse checkout stamps dirty. The worktree is also walked with `lstat` (no
+symlink is followed): a FIFO, device or socket, and a `.git` entry anywhere below
+the top, count as untracked. `dmgstamp` and `pinldflags` refuse a symlink as
 `--out` / `--config-out`.
 
 **Residual risk.** Without a code signature there is nothing to check the

@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"crypto/sha1" //nolint:gosec // git's own checksum
 	"encoding/hex"
-	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,12 +20,25 @@ import (
 func git(t *testing.T, dir string, args ...string) string {
 	t.Helper()
 	c := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=t", "-c", "user.email=t@t"}, args...)...)
-	c.Env = Env(os.Environ())
+	c.Env = fixtureEnv()
 	out, err := c.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git %v: %v\n%s", args, err, out)
 	}
 	return string(out)
+}
+
+// fixtureEnv is the environment without any GIT_ variable, so a fixture is
+// built in the directory it is given, whatever the caller exported. (git is
+// used to BUILD fixtures only; the package itself never runs it.)
+func fixtureEnv() []string {
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "GIT_") {
+			env = append(env, kv)
+		}
+	}
+	return env
 }
 
 // realRepo makes a repository whose only commit holds the file f ("1").
@@ -53,7 +65,7 @@ func write(t *testing.T, d, name, content string) {
 // verdict is Check's answer on the real worktree d.
 func verdict(t *testing.T, d string) Report {
 	t.Helper()
-	r, err := Check(d, func(args ...string) (string, int, error) { return Run(d, args...) })
+	r, err := Check(d)
 	if err != nil {
 		t.Fatalf("Check: %v", err)
 	}
@@ -260,10 +272,9 @@ func secRepo(t *testing.T) string {
 }
 
 // blobHex is the object id of a blob holding data.
-func blobHex(data string) string {
-	id, _ := blobID(40, []byte(data))
-	return id
-}
+func blobHex(data string) string { return blobID([]byte(data)) }
+
+const zeroID = "0000000000000000000000000000000000000000"
 
 // patchFile replaces every occurrence of the raw bytes old by new in the git
 // file p (an index or a commit-graph) and rewrites its trailing SHA-1 checksum.
@@ -322,10 +333,8 @@ func TestForgedIndexBehindCacheTreeIsDirty(t *testing.T) {
 
 // A commit-graph naming another root tree for HEAD must be ignored: HEAD's tree
 // is the real one, so a worktree and index holding the other commit's content
-// are dirty. This is a regression guard on the verdict: `ls-tree HEAD` reads the
-// commit object, not the graph, so it also passes without core.commitGraph=false
-// (git 2.54); that flag is defence in depth, pinned by
-// TestConfigArgsIgnoreTheCommitGraph.
+// are dirty. This is a guard on the verdict: the reader opens the commit object
+// itself and has no code that reads a commit-graph.
 func TestForgedCommitGraphIsIgnored(t *testing.T) {
 	d := secRepo(t)
 	a := strings.TrimSpace(git(t, d, "rev-parse", "HEAD^{tree}"))
@@ -371,28 +380,6 @@ func TestCleanFilterIsNeverRun(t *testing.T) {
 	}
 }
 
-// Check runs no `git status`: it applies clean filters.
-func TestCheckNeverRunsGitStatus(t *testing.T) {
-	d := t.TempDir()
-	run := func(args ...string) (string, int, error) {
-		if args[0] == "status" || args[0] == "diff" || args[0] == "diff-files" || args[0] == "diff-index" {
-			t.Errorf("Check ran git %s", args[0])
-		}
-		return fake(d, nil, answer{}, answer{}, answer{})(args...)
-	}
-	if _, err := Check(d, run); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// Every git call carries core.commitGraph=false.
-func TestConfigArgsIgnoreTheCommitGraph(t *testing.T) {
-	c := Command(t.TempDir(), "rev-parse")
-	if !strings.Contains(strings.Join(c.Args, " "), "-c core.commitGraph=false") {
-		t.Errorf("git args %q lack core.commitGraph=false", c.Args)
-	}
-}
-
 // refs/replace must not change what HEAD is: after `git replace A B` a plain
 // git status compares with B, and calls a worktree holding B's files clean.
 func TestReplaceObjectsAreIgnored(t *testing.T) {
@@ -424,36 +411,11 @@ func TestFileModeFalseDoesNotHideChmod(t *testing.T) {
 	cleanWant(t, d, false, "chmod 755 with core.fileMode=false")
 }
 
-// Run stops git and fails when it writes more than MaxOutput bytes.
-func TestRunBoundsItsOutput(t *testing.T) {
-	d := realRepo(t)
-	old := MaxOutput
-	MaxOutput = 1024
-	defer func() { MaxOutput = old }()
-	done := make(chan error, 1)
-	go func() {
-		_, _, err := Run(d, "-c", "alias.big=!yes", "big")
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if err == nil || !strings.Contains(err.Error(), "bytes of output") {
-			t.Errorf("Run err = %v; want the output bound error", err)
-		}
-	case <-time.After(30 * time.Second):
-		t.Fatal("Run did not return: the output is not bounded")
-	}
-	if out, code, err := Run(d, "rev-parse", "--is-inside-work-tree"); err != nil || code != 0 || out != "true\n" {
-		t.Errorf("a small answer = %q, %d, %v", out, code, err)
-	}
-}
-
-// More paths than one hash-object call takes still all get compared, and the
-// rewritten one is found among them.
-func TestManyPathsAreBatched(t *testing.T) {
+// Many files are all compared, and the rewritten one is found among them.
+func TestManyPathsAreCompared(t *testing.T) {
 	d := realRepo(t)
 	name := func(i int) string { return strings.Repeat("n", 60) + strconv.Itoa(i) }
-	const n = 2500 // ~165 KB of names: three batches
+	const n = 2500
 	for i := 0; i < n; i++ {
 		write(t, d, name(i), "x")
 	}
@@ -461,10 +423,8 @@ func TestManyPathsAreBatched(t *testing.T) {
 	git(t, d, "commit", "-q", "-m", "many")
 	cleanWant(t, d, true, "many files")
 	write(t, d, name(n-1), "y")
-	ls := git(t, d, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
-	mod, err := ContentModified(d, func(args ...string) (string, int, error) { return Run(d, args...) }, ls)
-	if err != nil || len(mod) != 1 || mod[0] != name(n-1) {
-		t.Errorf("ContentModified = %q, %v; want just %q", mod, err, name(n-1))
+	if r := verdict(t, d); r.Modified != 1 {
+		t.Errorf("Check = %+v; want exactly the one rewritten file Modified", r)
 	}
 }
 
@@ -479,62 +439,6 @@ func TestCheckDoesNotWriteTheIndex(t *testing.T) {
 	after, _ := os.ReadFile(filepath.Join(d, ".git", "index"))
 	if string(before) != string(after) {
 		t.Error("Check wrote the index")
-	}
-}
-
-// A grandchild that keeps git's output pipe open must not keep Run blocked
-// after the timeout has killed git.
-func TestRunReturnsAfterTimeoutDespiteAGrandchild(t *testing.T) {
-	if _, err := exec.LookPath("sleep"); err != nil {
-		t.Skip("no sleep(1)")
-	}
-	oldT, oldW := Timeout, WaitDelay
-	Timeout, WaitDelay = 200*time.Millisecond, 200*time.Millisecond
-	defer func() { Timeout, WaitDelay = oldT, oldW }()
-	start := time.Now()
-	_, _, err := Run(t.TempDir(), "-c", "alias.hang=!sleep 4", "hang")
-	if err == nil {
-		t.Error("Run succeeded; want a timeout error")
-	}
-	if d := time.Since(start); d > 2*time.Second {
-		t.Errorf("Run returned after %v, held by the grandchild", d)
-	}
-}
-
-func TestContentModifiedRefusals(t *testing.T) {
-	d := t.TempDir()
-	write(t, d, "a", "x")
-	sha1id := strings.Repeat("0", 40)
-	never := func(args ...string) (string, int, error) { t.Fatalf("git ran: %v", args); return "", 0, nil }
-	for name, tc := range map[string]struct {
-		ls   string
-		run  Runner
-		max  int
-		want string
-	}{
-		"bad record":      {"H a\x00", never, 0, "unreadable"},
-		"short fields":    {"100644 " + sha1id + "\ta\x00", never, 0, "unreadable"},
-		"odd id length":   {"120000 blob " + strings.Repeat("0", 41) + "\tl\x00", never, 0, "neither SHA-1"},
-		"too many":        {"100644 blob " + sha1id + "\ta\x00100644 blob " + sha1id + "\ta\x00", never, 1, "more than"},
-		"hash fails":      {"100644 blob " + sha1id + "\ta\x00", func(...string) (string, int, error) { return "", 128, nil }, 0, "exited 128"},
-		"hash short":      {"100644 blob " + sha1id + "\ta\x00", func(...string) (string, int, error) { return "a\nb\n", 0, nil }, 0, "answered"},
-		"hash cannot run": {"100644 blob " + sha1id + "\ta\x00", func(...string) (string, int, error) { return "", 0, errors.New("boom") }, 0, "boom"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if tc.max > 0 {
-				old := MaxTracked
-				MaxTracked = tc.max
-				defer func() { MaxTracked = old }()
-			}
-			if tc.want == "neither SHA-1" {
-				if err := os.Symlink("t", filepath.Join(d, "l")); err != nil {
-					t.Fatal(err)
-				}
-			}
-			if _, err := ContentModified(d, tc.run, tc.ls); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("err = %v; want one containing %q", err, tc.want)
-			}
-		})
 	}
 }
 
@@ -556,61 +460,5 @@ func TestIndexDiffers(t *testing.T) {
 		if got := IndexDiffers(tc.tree, tc.stage); len(got) != tc.want {
 			t.Errorf("%s: IndexDiffers = %q; want %d path(s)", name, got, tc.want)
 		}
-	}
-}
-
-// A batch that fills up mid-scan is hashed at once, and its failure ends the
-// scan: it must not be left for a later, luckier batch to mask.
-func TestContentModifiedFailureOfAFullBatchIsAnError(t *testing.T) {
-	d := t.TempDir()
-	zero := strings.Repeat("0", 40)
-	var ls strings.Builder
-	for i := 0; ls.Len() < 2*maxBatchBytes; i++ {
-		name := strings.Repeat("n", 240) + strconv.Itoa(i)
-		write(t, d, name, "x")
-		ls.WriteString("100644 blob " + zero + "\t" + name + "\x00")
-	}
-	calls := 0
-	run := func(args ...string) (string, int, error) {
-		calls++
-		if calls == 1 {
-			return "", 128, nil
-		}
-		return strings.Repeat(zero+"\n", len(args)-2), 0, nil
-	}
-	if _, err := ContentModified(d, run, ls.String()); err == nil || !strings.Contains(err.Error(), "exited 128") {
-		t.Errorf("err = %v; want the first batch's failure", err)
-	}
-}
-
-// Check passes on the failures of the two commands it added.
-func TestCheckStageFailuresAreErrors(t *testing.T) {
-	d := t.TempDir()
-	base := fake(d, nil, answer{}, answer{}, answer{})
-	stage := func(out string, code int, err error) Runner {
-		return func(args ...string) (string, int, error) {
-			if args[0] == "ls-files" {
-				for _, x := range args {
-					if x == "-s" {
-						return out, code, err
-					}
-				}
-			}
-			return base(args...)
-		}
-	}
-	for name, tc := range map[string]struct {
-		run  Runner
-		want string
-	}{
-		"stage exit":   {stage("", 128, nil), "git ls-files -s exited 128"},
-		"stage run":    {stage("", 0, errors.New("boom")), "git ls-files -s: boom"},
-		"stage record": {stage("garbage\x00", 0, nil), "unreadable"},
-	} {
-		t.Run(name, func(t *testing.T) {
-			if _, err := Check(d, tc.run); err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Errorf("error = %v; want one containing %q", err, tc.want)
-			}
-		})
 	}
 }

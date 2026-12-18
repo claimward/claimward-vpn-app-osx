@@ -7,20 +7,21 @@
 //
 //	dmgstamp --dmg dist/Claimward-Installer.dmg --out dist/Claimward-Installer.dmg.head
 //
-// A git that fails is an error and no stamp is written: a failed git call
-// is never read as a clean worktree, and `git status` is never run (it trusts
-// the index's cache-tree and runs clean filters): see internal/worktree. "clean" is sampled when the stamp is
-// written. Untracked files are listed with no exclusion source at all (no
-// .gitignore, .git/info/exclude or core.excludesFile), so none can hide itself or
-// a neighbour: any untracked file outside bin/, dist/ and .task/ makes the stamp
-// "dirty". The working directory must be the top of its git worktree
-// (rev-parse --show-toplevel), so core.worktree or a subdirectory is refused. A tracked
-// file marked `--skip-worktree` or `--assume-unchanged` (so also a sparse
-// checkout) is invisible to `git status`, so it is read from `git ls-files -v`
-// and the stamp is "dirty". git runs without fsmonitor or untracked cache, with
-// the GIT_ environment scrubbed, in the working directory (see internal/worktree).
-// --out is refused when it is a symlink, and the stamp is written to a temporary
-// file renamed into place, so nothing is ever written through a link.
+// git is never run: HEAD and the cleanliness verdict come from the pure-Go
+// reader of internal/worktree, which reads the object database, the index and the
+// files itself and hashes every tracked file, so no repository configuration
+// (fsmonitor, a clean filter, a promisor remote, replace refs, a commit-graph)
+// can run code or answer for it. A reader that fails is an error and no stamp is
+// written: a failure is never read as a clean worktree. "clean" is sampled when
+// the stamp is written. Untracked files are found with no exclusion source at all
+// (no .gitignore, .git/info/exclude or core.excludesFile), so none can hide itself
+// or a neighbour: any untracked file outside bin/, dist/ and .task/ makes the
+// stamp "dirty". The working directory must be the top of its git worktree (it
+// holds .git), so a subdirectory is refused. A tracked file marked
+// skip-worktree or assume-unchanged (so also a sparse checkout) makes the stamp
+// "dirty". --out is refused when it is a symlink, and the stamp is written
+// to a temporary file renamed into place, so nothing is ever written through a
+// link.
 package main
 
 import (
@@ -29,7 +30,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/claimward/claimward-vpn-app-osx/internal/safewrite"
 	"github.com/claimward/claimward-vpn-app-osx/internal/worktree"
@@ -41,19 +41,14 @@ var (
 	getwd  = os.Getwd
 )
 
-// gitRun runs git with args and returns its output and exit code; err is set
-// when git could not be run at all.
-type gitRun func(args ...string) (out string, code int, err error)
-
-// execGit runs git in the working directory of the process, with no fsmonitor
-// and none of the GIT_ variables that point git elsewhere (see worktree.Run).
-func execGit(args ...string) (string, int, error) {
-	wd, err := getwd()
-	if err != nil {
-		return "", 0, err
-	}
-	return worktree.Run(wd, args...)
+// repo is what the stamp needs of a repository: the commit HEAD names and the
+// cleanliness report of the worktree.
+type repo struct {
+	head  func(dir string) (string, error)
+	check func(dir string) (worktree.Report, error)
 }
+
+var pureGo = repo{head: worktree.Head, check: worktree.Check}
 
 func main() {
 	if err := RootCmd().Execute(); err != nil {
@@ -63,9 +58,9 @@ func main() {
 }
 
 // RootCmd returns the command; tests drive it with SetArgs/SetOut/SetErr.
-func RootCmd() *cobra.Command { return newRootCmd(execGit) }
+func RootCmd() *cobra.Command { return newRootCmd(pureGo) }
 
-func newRootCmd(git gitRun) *cobra.Command {
+func newRootCmd(r repo) *cobra.Command {
 	var dmg, out string
 	cmd := &cobra.Command{
 		Use:           "dmgstamp --dmg FILE --out FILE",
@@ -74,7 +69,7 @@ func newRootCmd(git gitRun) *cobra.Command {
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return run(dmg, out, git)
+			return run(dmg, out, r)
 		},
 	}
 	cmd.Flags().StringVar(&dmg, "dmg", "", "the DMG to stamp")
@@ -82,34 +77,31 @@ func newRootCmd(git gitRun) *cobra.Command {
 	return cmd
 }
 
-// state is "clean" only when the HEAD-tree comparison answered with no difference AND
-// no tracked file is marked skip-worktree or assume-unchanged (a status ignores
-// the content of such a file); any such file makes it "dirty".
-func state(git gitRun) (string, error) {
-	wd, err := getwd()
+// state is "clean" only when the report has no difference of any kind.
+func state(wd string, r repo) (string, error) {
+	rep, err := r.check(wd)
 	if err != nil {
 		return "", err
 	}
-	r, err := worktree.Check(wd, worktree.Runner(git))
-	if err != nil {
-		return "", err
-	}
-	if r.Clean() {
+	if rep.Clean() {
 		return "clean", nil
 	}
 	return "dirty", nil
 }
 
-func stamp(dmg []byte, git gitRun) (string, error) {
-	head, code, err := git("rev-parse", "HEAD")
+func stamp(dmg []byte, r repo) (string, error) {
+	wd, err := getwd()
 	if err != nil {
-		return "", fmt.Errorf("git rev-parse: %w", err)
+		return "", err
 	}
-	head = strings.TrimSpace(head)
-	if code != 0 || head == "" {
-		return "", fmt.Errorf("git rev-parse HEAD exited %d", code)
+	head, err := r.head(wd)
+	if err != nil {
+		return "", fmt.Errorf("HEAD: %w", err)
 	}
-	wt, err := state(git)
+	if head == "" {
+		return "", errors.New("HEAD is empty")
+	}
+	wt, err := state(wd, r)
 	if err != nil {
 		return "", err
 	}
@@ -117,7 +109,7 @@ func stamp(dmg []byte, git gitRun) (string, error) {
 	return head + " " + wt + " " + hex.EncodeToString(h[:]) + "\n", nil
 }
 
-func run(dmg, out string, git gitRun) error {
+func run(dmg, out string, r repo) error {
 	if dmg == "" || out == "" {
 		return errors.New("--dmg and --out are required")
 	}
@@ -125,7 +117,7 @@ func run(dmg, out string, git gitRun) error {
 	if err != nil {
 		return err
 	}
-	s, err := stamp(b, git)
+	s, err := stamp(b, r)
 	if err != nil {
 		return err
 	}
