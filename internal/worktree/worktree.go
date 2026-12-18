@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-3-Clause
 
-// Package worktree decides whether a git worktree equals HEAD. It covers
-// exactly these ways of making `git status` say "clean":
+// Package worktree decides whether a git worktree equals HEAD. Hardening:
+// compare against the HEAD tree, never run filters, ignore the commit-graph.
+// It covers exactly these ways of making `git status` say "clean":
 //
 //   - a tracked file marked `--skip-worktree` or `--assume-unchanged` (so also
 //     a sparse checkout) is reported unchanged whatever its content: read with
@@ -14,22 +15,33 @@
 //   - `core.worktree`, or a directory below the top of the worktree, make git
 //     look at another tree or at a part of it: `rev-parse --show-toplevel`
 //     must be the very directory asked about, or Check is an error;
-//   - a cached stat that matches a rewritten file (same size, recorded
-//     timestamps, or an fsmonitor that let git refresh the index without
-//     reading the file) makes git status call it clean: no tracked file is
-//     taken as clean on its stat data, ContentModified hashes its raw content
-//     (no clean filter runs) and compares it with the indexed blob;
+//   - a cached stat that matches a rewritten file, or an index entry that was
+//     rewritten to name the blob of the modified content (git status skips a
+//     subtree its cache-tree extension says equals HEAD's): neither the stat
+//     data nor the index is trusted. The committed tree is read with
+//     `git ls-tree -r HEAD`, the index must list exactly the same paths, modes
+//     and object ids (stage 0), and every file on disk is hashed raw and
+//     compared with HEAD's object id;
+//   - a clean filter (`filter.<driver>.clean` from .git/config with
+//     .git/info/attributes) is code that would run inside `git status`: Check
+//     never runs `git status` or anything else that applies attributes, and the
+//     files are hashed with `git hash-object --no-filters`;
+//   - a forged commit-graph could name another root tree for HEAD:
+//     `core.commitGraph=false` on every git call;
 //   - refs/replace objects would let a replaced HEAD read as the commit it was
 //     replaced by: every git call runs with --no-replace-objects;
-//   - core.fileMode=false would hide a chmod: it is forced to true;
+//   - core.fileMode=false would hide a chmod: it is forced to true, and the
+//     executable bit of every file on disk is compared with HEAD's mode;
 //   - any untracked file, whatever hides it (.gitignore files, which may
 //     themselves be untracked, .git/info/exclude, core.excludesFile): the
 //     untracked files are listed with no exclusion source at all, and only
 //     AllowedUntracked (the build outputs bin/, dist/, .task/) may be present.
 //
-// It does not cover: the content of the allowed directories, a submodule's
-// own state beyond `--ignore-submodules=none`, or anything changed after Check
-// returned. A git that cannot answer is an error, never "clean".
+// It does not cover: the content of the allowed directories, the integrity of
+// the object database itself (a rewritten object file), or anything changed
+// after Check returned. A gitlink (submodule) is clean only if the submodule
+// is itself a clean worktree at the committed commit. A git that cannot answer
+// is an error, never "clean".
 package worktree
 
 import (
@@ -60,13 +72,15 @@ var WaitDelay = 5 * time.Second
 // files inside them do not make a worktree dirty. Anything else untracked does.
 var AllowedUntracked = []string{"bin/", "dist/", ".task/"}
 
-// ConfigArgs precede every git command: no fsmonitor, no untracked cache, and
-// the executable bit always compared.
-var ConfigArgs = []string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.fileMode=true"}
+// ConfigArgs precede every git command: no fsmonitor, no untracked cache, no
+// commit-graph (a forged one could name another root tree for HEAD; see
+// git-config(1) core.commitGraph), and the executable bit always compared.
+var ConfigArgs = []string{"-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.commitGraph=false", "-c", "core.fileMode=true"}
 
-// StatusArgs list the tracked paths that differ from HEAD or the index
-// (untracked files are listed by UntrackedArgs).
-var StatusArgs = []string{"status", "--porcelain", "--untracked-files=no", "--ignore-submodules=none"}
+// LsTreeArgs read the committed tree: `<mode> SP <type> SP <object> TAB <path>`
+// for every blob, symlink and gitlink of HEAD (git-ls-tree(1)), whatever the
+// index says.
+var LsTreeArgs = []string{"ls-tree", "-r", "-z", "--full-tree", "HEAD"}
 
 // ToplevelArgs ask git for the top of the worktree it is looking at.
 var ToplevelArgs = []string{"rev-parse", "--show-toplevel"}
@@ -122,45 +136,127 @@ func Hidden(out string) []string {
 }
 
 // LsStageArgs list every index entry as `<mode> <object id> <stage>\t<path>`;
-// ContentModified compares each with the file on disk.
+// IndexDiffers compares them with HEAD's tree.
 var LsStageArgs = []string{"ls-files", "-s", "-z"}
 
-// MaxTracked bounds the index entries ContentModified will compare; a larger
-// index is an error (an unread worktree is never a clean one).
+// MaxTracked bounds the entries compared; a larger tree or index is an error
+// (an unread worktree is never a clean one).
 var MaxTracked = 1 << 20
+
+// MaxDepth bounds how deep nested submodules are followed.
+const MaxDepth = 4
 
 // maxBatchBytes bounds the paths handed to one `git hash-object` call.
 const maxBatchBytes = 64 << 10
 
-// ContentModified returns the tracked paths whose content on disk is not the
-// blob the index records, read from `git ls-files -s -z` output in lsStage.
-// `git status` answers from the cached stat data of the index entries and
-// reads the file only for an entry that cannot be told apart by it; a file
-// rewritten with the same size and the recorded timestamps (or a lying
-// fsmonitor, whose "unchanged" lets git refresh the index without reading the
-// file) matches its entry and is called clean (racy-git, "Racy Git": only an
-// entry whose mtime is not older than the index's is compared by content).
-// So no cached stat is trusted here, and the index is not written:
+// Entry is one record of `git ls-tree` or `git ls-files -s`.
+type Entry struct {
+	Mode  string
+	OID   string
+	Stage string // "0" for a tree entry
+	Path  string
+}
+
+func splitRecords(out string, what string, fields int, oidAt, stageAt int) ([]Entry, error) {
+	var es []Entry
+	for _, rec := range strings.Split(out, "\x00") {
+		if rec == "" {
+			continue
+		}
+		if len(es) >= MaxTracked {
+			return nil, fmt.Errorf("more than %d tracked paths: not compared", MaxTracked)
+		}
+		meta, path, found := strings.Cut(rec, "\t")
+		f := strings.Fields(meta)
+		if !found || len(f) != fields || path == "" {
+			return nil, fmt.Errorf("unreadable %s record %q", what, rec)
+		}
+		e := Entry{Mode: f[0], OID: f[oidAt], Stage: "0", Path: path}
+		if stageAt >= 0 {
+			e.Stage = f[stageAt]
+		}
+		es = append(es, e)
+	}
+	return es, nil
+}
+
+// ParseTree reads the output of `git ls-tree -r -z`.
+func ParseTree(out string) ([]Entry, error) {
+	return splitRecords(out, "ls-tree", 3, 2, -1)
+}
+
+// ParseStage reads the output of `git ls-files -s -z`.
+func ParseStage(out string) ([]Entry, error) {
+	return splitRecords(out, "ls-files -s", 3, 1, 2)
+}
+
+// IndexDiffers returns the paths where the index is not HEAD's tree: an
+// unmerged entry, a path on one side only, or another mode or object id. The
+// index is read entry by entry (`ls-files -s`), never through its cache-tree
+// extension, which `git status` trusts to skip a subtree.
+func IndexDiffers(tree, stage []Entry) []string {
+	head := make(map[string]Entry, len(tree))
+	for _, e := range tree {
+		head[e.Path] = e
+	}
+	seen := make(map[string]bool, len(stage))
+	diff := make(map[string]bool)
+	var paths []string
+	add := func(p string) {
+		if !diff[p] {
+			diff[p] = true
+			paths = append(paths, p)
+		}
+	}
+	for _, e := range stage {
+		h, ok := head[e.Path]
+		if e.Stage != "0" || !ok || h.Mode != e.Mode || h.OID != e.OID {
+			add(e.Path)
+			continue
+		}
+		seen[e.Path] = true
+	}
+	for _, e := range tree {
+		if !seen[e.Path] {
+			add(e.Path)
+		}
+	}
+	return paths
+}
+
+// ContentModified returns the paths of HEAD's tree (output of LsTreeArgs in
+// lsTree) whose file on disk is not what HEAD records. Nothing is read from the
+// index and no cached stat is trusted (racy-git; a lying fsmonitor; a forged
+// index), and nothing is written:
 //
 //   - a regular file is hashed by `git hash-object --no-filters -- <paths>`,
 //     which reads the file and hashes its raw bytes (git-hash-object(1):
 //     --no-filters hashes the file as is, whatever the attributes), then
-//     compared with the entry's object id. No clean filter runs: one is code
-//     taken from .git/config or .git/info/attributes, and may answer the
-//     committed blob whatever the file holds. A repository that stores a
-//     filtered or CRLF-converted content therefore reads as modified: it fails
-//     safe, and this repository tracks no .gitattributes;
+//     compared with HEAD's object id. No clean filter runs: one is code taken
+//     from .git/config or .git/info/attributes (gitattributes(5),
+//     filter.<driver>.clean), and may answer the committed blob whatever the
+//     file holds. A repository that stores a filtered or CRLF-converted
+//     content therefore reads as modified: it fails safe, and this repository
+//     tracks no .gitattributes. Its executable bit must be HEAD's mode
+//     (100755 or 100644);
 //   - a symlink is compared as git stores it, the blob of its target text,
 //     hashed here with the repository's own algorithm (40 hex digits: SHA-1,
 //     64: SHA-256);
 //   - a path that is missing, or is no longer of the recorded kind, is modified;
-//   - a gitlink (mode 160000) is left to `git status --ignore-submodules=none`;
-//     an unmerged entry (stage > 0) is modified.
+//   - a gitlink (mode 160000) is modified unless the submodule is itself a
+//     clean worktree whose HEAD is the recorded commit.
 //
-// A mode change is not a content change and stays with git status, which
-// compares the executable bit (ConfigArgs forces core.fileMode=true). An error is returned
-// when git cannot hash a file or the index is larger than MaxTracked.
-func ContentModified(dir string, run Runner, lsStage string) ([]string, error) {
+// An error is returned when git cannot hash a file or the tree is larger than
+// MaxTracked.
+func ContentModified(dir string, run Runner, lsTree string) ([]string, error) {
+	tree, err := ParseTree(lsTree)
+	if err != nil {
+		return nil, err
+	}
+	return contentModified(dir, run, tree, 0)
+}
+
+func contentModified(dir string, run Runner, tree []Entry, depth int) ([]string, error) {
 	var modified, batch []string
 	var batchOID []string
 	batchBytes := 0
@@ -184,31 +280,17 @@ func ContentModified(dir string, run Runner, lsStage string) ([]string, error) {
 		batch, batchOID, batchBytes = batch[:0], batchOID[:0], 0
 		return nil
 	}
-	n := 0
-	for _, rec := range strings.Split(lsStage, "\x00") {
-		if rec == "" {
-			continue
-		}
-		if n++; n > MaxTracked {
-			return nil, fmt.Errorf("more than %d tracked paths: not compared", MaxTracked)
-		}
-		meta, path, found := strings.Cut(rec, "\t")
-		f := strings.Fields(meta)
-		if !found || len(f) != 3 || path == "" {
-			return nil, fmt.Errorf("unreadable ls-files -s record %q", rec)
-		}
-		mode, oid, stage := f[0], f[1], f[2]
-		if stage != "0" {
-			modified = append(modified, path)
-			continue
-		}
+	for _, e := range tree {
+		path, mode, oid := e.Path, e.Mode, e.OID
 		full := filepath.Join(dir, filepath.FromSlash(path))
 		fi, err := os.Lstat(full)
 		switch {
-		case mode == "160000":
-			continue
 		case err != nil:
 			modified = append(modified, path)
+		case mode == "160000":
+			if !fi.IsDir() || depth >= MaxDepth || !submoduleClean(full, run, path, oid, depth) {
+				modified = append(modified, path)
+			}
 		case mode == "120000":
 			if fi.Mode()&os.ModeSymlink == 0 {
 				modified = append(modified, path)
@@ -228,6 +310,8 @@ func ContentModified(dir string, run Runner, lsStage string) ([]string, error) {
 			}
 		case !fi.Mode().IsRegular():
 			modified = append(modified, path)
+		case (mode != "100644" && mode != "100755") || (fi.Mode()&0o100 != 0) != (mode == "100755"):
+			modified = append(modified, path)
 		default:
 			batch = append(batch, path)
 			batchOID = append(batchOID, oid)
@@ -242,6 +326,20 @@ func ContentModified(dir string, run Runner, lsStage string) ([]string, error) {
 		return nil, err
 	}
 	return modified, nil
+}
+
+// submoduleClean: the submodule at path is a worktree of its own whose HEAD is
+// oid and which is itself clean. Any failure to read it is "not clean".
+func submoduleClean(full string, run Runner, path, oid string, depth int) bool {
+	sub := func(args ...string) (string, int, error) {
+		return run(append([]string{"-C", filepath.FromSlash(path)}, args...)...)
+	}
+	head, code, err := sub("rev-parse", "HEAD")
+	if err != nil || code != 0 || strings.TrimSpace(head) != oid {
+		return false
+	}
+	r, err := check(full, sub, depth+1)
+	return err == nil && r.Clean()
 }
 
 // blobID is the object id git gives a blob holding data: a hash of
@@ -338,10 +436,10 @@ type Runner func(args ...string) (out string, code int, err error)
 
 // Report counts what keeps a worktree from equalling HEAD.
 type Report struct {
-	Changed   int // tracked paths differing from HEAD or the index, per git status
+	Changed   int // paths where the index is not HEAD's tree (staged, unmerged, added, removed)
 	Hidden    int // tracked paths marked skip-worktree/assume-unchanged, or not plainly cached
 	Untracked int // untracked paths outside AllowedUntracked, whatever excludes them
-	Modified  int // tracked paths whose content on disk is not the indexed blob, whatever their cached stat says
+	Modified  int // tracked paths whose file on disk is not what HEAD records, whatever the index and cached stat say
 }
 
 // Clean is true only when all four counts are zero.
@@ -367,7 +465,10 @@ func SameDir(a, b string) (bool, error) {
 // report dir itself as its toplevel, or Check is an error (core.worktree and a
 // subdirectory both make git answer about something else). Any git that fails
 // to run or exits non-zero is an error: an unread worktree is never a clean one.
-func Check(dir string, run Runner) (Report, error) {
+// It never runs `git status`, which applies clean filters.
+func Check(dir string, run Runner) (Report, error) { return check(dir, run, 0) }
+
+func check(dir string, run Runner, depth int) (Report, error) {
 	var r Report
 	top, err := ok(run, "rev-parse --show-toplevel", ToplevelArgs)
 	if err != nil {
@@ -380,25 +481,29 @@ func Check(dir string, run Runner) (Report, error) {
 	if !same {
 		return r, fmt.Errorf("%s is not the top of its git worktree (git says %s)", dir, strings.TrimSpace(top))
 	}
-	out, err := ok(run, "status", StatusArgs)
+	lt, err := ok(run, "ls-tree", LsTreeArgs)
 	if err != nil {
 		return r, err
 	}
-	for _, line := range strings.Split(out, "\n") {
-		if strings.TrimSpace(line) != "" {
-			r.Changed++
-		}
+	tree, err := ParseTree(lt)
+	if err != nil {
+		return r, err
 	}
+	st, err := ok(run, "ls-files -s", LsStageArgs)
+	if err != nil {
+		return r, err
+	}
+	stage, err := ParseStage(st)
+	if err != nil {
+		return r, err
+	}
+	r.Changed = len(IndexDiffers(tree, stage))
 	ls, err := ok(run, "ls-files -v", LsFilesArgs)
 	if err != nil {
 		return r, err
 	}
 	r.Hidden = len(Hidden(ls))
-	stage, err := ok(run, "ls-files -s", LsStageArgs)
-	if err != nil {
-		return r, err
-	}
-	mod, err := ContentModified(dir, run, stage)
+	mod, err := contentModified(dir, run, tree, depth)
 	if err != nil {
 		return r, err
 	}

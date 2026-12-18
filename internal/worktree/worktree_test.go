@@ -25,7 +25,7 @@ func TestEnv(t *testing.T) {
 func TestCommand(t *testing.T) {
 	t.Setenv("GIT_DIR", "/elsewhere")
 	c := Command("/some/dir", "status")
-	want := []string{"git", "--no-replace-objects", "-C", "/some/dir", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.fileMode=true", "status"}
+	want := []string{"git", "--no-replace-objects", "-C", "/some/dir", "-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false", "-c", "core.commitGraph=false", "-c", "core.fileMode=true", "status"}
 	if !reflect.DeepEqual(c.Args, want) {
 		t.Errorf("Args = %q, want %q", c.Args, want)
 	}
@@ -47,6 +47,8 @@ type answer struct {
 
 // fake answers by the first argument and, for ls-files, by --others. The
 // toplevel it reports is the directory of the test, unless top says otherwise.
+// `status` is the answer of `git ls-tree` (the committed tree); the index
+// (ls-files -s) is empty.
 func fake(dir string, top *answer, status, ls, others answer) Runner {
 	return func(args ...string) (string, int, error) {
 		if args[0] == "rev-parse" {
@@ -71,6 +73,8 @@ func fake(dir string, top *answer, status, ls, others answer) Runner {
 	}
 }
 
+var zeroID = strings.Repeat("0", 40)
+
 func TestCheck(t *testing.T) {
 	none := answer{}
 	d := t.TempDir()
@@ -78,11 +82,12 @@ func TestCheck(t *testing.T) {
 		run  Runner
 		want Report
 	}{
-		"clean":      {fake(d, nil, none, answer{out: "H a\x00H b\x00"}, none), Report{}},
-		"changed":    {fake(d, nil, answer{out: " M a\n D b\n"}, none, none), Report{Changed: 2}},
-		"hidden":     {fake(d, nil, none, answer{out: "H a\x00S b\x00h c\x00"}, none), Report{Hidden: 2}},
-		"untracked":  {fake(d, nil, none, none, answer{out: "x.go\x00y.go\x00"}), Report{Untracked: 2}},
-		"blank line": {fake(d, nil, answer{out: " M a\n\n"}, none, none), Report{Changed: 1}},
+		"clean": {fake(d, nil, none, answer{out: "H a\x00H b\x00"}, none), Report{}},
+		// HEAD has two files the (empty) index and the disk lack.
+		"changed":      {fake(d, nil, answer{out: "100644 blob " + zeroID + "\ta\x00100644 blob " + zeroID + "\tb\x00"}, none, none), Report{Changed: 2, Modified: 2}},
+		"hidden":       {fake(d, nil, none, answer{out: "H a\x00S b\x00h c\x00"}, none), Report{Hidden: 2}},
+		"untracked":    {fake(d, nil, none, none, answer{out: "x.go\x00y.go\x00"}), Report{Untracked: 2}},
+		"empty record": {fake(d, nil, answer{out: "\x00"}, none, none), Report{}},
 		// Build outputs are allowed, whatever is in them; a lookalike is not.
 		"build outputs": {fake(d, nil, none, none, answer{out: "bin/app\x00dist/x/y.dmg\x00.task/c/z\x00"}), Report{}},
 		"lookalikes":    {fake(d, nil, none, none, answer{out: "bin\x00dist.go\x00src/dist/x\x00.tasks/a\x00xbin/a\x00"}), Report{Untracked: 5}},
@@ -100,7 +105,7 @@ func TestCheck(t *testing.T) {
 }
 
 func TestReportCleanNeedsAllThree(t *testing.T) {
-	for _, r := range []Report{{Changed: 1}, {Hidden: 1}, {Untracked: 1}} {
+	for _, r := range []Report{{Changed: 1}, {Hidden: 1}, {Untracked: 1}, {Modified: 1}} {
 		if r.Clean() {
 			t.Errorf("%+v is clean", r)
 		}
@@ -119,8 +124,8 @@ func TestCheckFailuresAreErrors(t *testing.T) {
 		run  Runner
 		want string
 	}{
-		"status exit": {fake(d, nil, bad, ok, ok), "git status exited 128"},
-		"status run":  {fake(d, nil, boom, ok, ok), "git status: cannot run"},
+		"tree exit":   {fake(d, nil, bad, ok, ok), "git ls-tree exited 128"},
+		"tree run":    {fake(d, nil, boom, ok, ok), "git ls-tree: cannot run"},
 		"ls exit":     {fake(d, nil, ok, bad, ok), "git ls-files -v exited 128"},
 		"ls run":      {fake(d, nil, ok, boom, ok), "git ls-files -v: cannot run"},
 		"others exit": {fake(d, nil, ok, ok, bad), "git ls-files --others exited 128"},

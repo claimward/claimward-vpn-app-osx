@@ -3,6 +3,9 @@
 package worktree
 
 import (
+	"bytes"
+	"crypto/sha1" //nolint:gosec // git's own checksum
+	"encoding/hex"
 	"errors"
 	"os"
 	"os/exec"
@@ -207,18 +210,170 @@ func TestCleanFilterCannotHideAnEdit(t *testing.T) {
 }
 
 // A CRLF file under a text attribute is not the committed LF blob: the raw
-// bytes differ, and the verdict fails safe to dirty.
-func TestCRLFUnderTextAttributeIsDirty(t *testing.T) {
+// bytes differ, so the verdict fails safe to dirty and counts the file as
+// Modified (a git that normalises line endings could call it clean).
+func TestCRLFUnderTextAttributeCountsAsModified(t *testing.T) {
 	d := realRepo(t)
-	if err := os.WriteFile(filepath.Join(d, ".git", "info", "attributes"), []byte("t.txt text\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(d, ".git", "info", "attributes"), []byte("t.txt text eol=lf\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	git(t, d, "config", "core.autocrlf", "input")
 	write(t, d, "t.txt", "a\nb\n")
 	git(t, d, "add", "t.txt")
 	git(t, d, "commit", "-q", "-m", "t")
 	cleanWant(t, d, true, "LF file")
 	write(t, d, "t.txt", "a\r\nb\r\n")
+	t.Logf("plain git status says %q", plainStatus(t, d))
 	cleanWant(t, d, false, "CRLF on disk, LF committed")
+	if r := verdict(t, d); r.Modified != 1 {
+		t.Errorf("Check = %+v: want the CRLF file counted as Modified", r)
+	}
+}
+
+// secRepo makes a repository with sub/f and g, committed, in a durable
+// directory under the test's own temporary directory.
+func secRepo(t *testing.T) string {
+	t.Helper()
+	d := realRepo(t)
+	if err := os.Mkdir(filepath.Join(d, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write(t, d, "sub/f", "7") // a blob no other file shares: a patch of its id touches one entry
+	write(t, d, "g", "g")
+	git(t, d, "add", ".")
+	git(t, d, "commit", "-q", "-m", "A")
+	return d
+}
+
+// blobHex is the object id of a blob holding data.
+func blobHex(data string) string {
+	id, _ := blobID(40, []byte(data))
+	return id
+}
+
+// patchFile replaces every occurrence of the raw bytes old by new in the git
+// file p (an index or a commit-graph) and rewrites its trailing SHA-1 checksum.
+func patchFile(t *testing.T, p string, old, new []byte) int {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := bytes.Count(b[:len(b)-20], old)
+	body := bytes.ReplaceAll(b[:len(b)-20], old, new)
+	sum := sha1.Sum(body) //nolint:gosec // git's own checksum
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, append(body, sum[:]...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+func unhex(t *testing.T, s string) []byte {
+	t.Helper()
+	b, err := hex.DecodeString(strings.TrimSpace(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// An index entry rewritten to name the blob of the modified content, with the
+// cache-tree extension untouched, makes `git status` skip the subtree. The
+// index is compared with HEAD's tree entry by entry, never through its
+// cache-tree, so the entry no longer being HEAD's makes the tree dirty.
+func TestForgedIndexBehindCacheTreeIsDirty(t *testing.T) {
+	d := secRepo(t)
+	git(t, d, "read-tree", "HEAD") // primes a complete cache-tree
+	if n := patchFile(t, filepath.Join(d, ".git", "index"), unhex(t, blobHex("7")), unhex(t, blobHex("2"))); n == 0 {
+		t.Fatal("the index holds no entry to forge")
+	}
+	write(t, d, "sub/f", "2")
+	if st := plainStatus(t, d); st != "" {
+		t.Skipf("git status sees the change (%q): no premise", st)
+	}
+	r := verdict(t, d)
+	if r.Clean() || r.Changed == 0 {
+		t.Errorf("Check = %+v: a forged index entry must read as differing from HEAD", r)
+	}
+	// With the working tree back at HEAD's content the forged entry alone
+	// still makes it dirty.
+	write(t, d, "sub/f", "7")
+	if r := verdict(t, d); r.Clean() {
+		t.Errorf("Check = %+v: clean with a forged index entry", r)
+	}
+}
+
+// A commit-graph naming another root tree for HEAD must be ignored
+// (core.commitGraph=false): HEAD's tree is the real one, so a worktree and
+// index holding the other commit's content are dirty.
+func TestForgedCommitGraphIsIgnored(t *testing.T) {
+	d := secRepo(t)
+	a := strings.TrimSpace(git(t, d, "rev-parse", "HEAD^{tree}"))
+	git(t, d, "checkout", "-q", "-b", "b")
+	write(t, d, "sub/f", "2")
+	git(t, d, "commit", "-q", "-am", "B")
+	b := strings.TrimSpace(git(t, d, "rev-parse", "HEAD^{tree}"))
+	git(t, d, "checkout", "-q", "-")
+	git(t, d, "commit-graph", "write", "--reachable")
+	if n := patchFile(t, filepath.Join(d, ".git", "objects", "info", "commit-graph"), unhex(t, a), unhex(t, b)); n == 0 {
+		t.Fatal("the commit-graph holds no root tree id to forge")
+	}
+	git(t, d, "read-tree", "b")
+	write(t, d, "sub/f", "2")
+	// Premise (git 2.54): the forged graph makes a plain `git status` read the
+	// other commit's tree; if it no longer does, the verdict below still holds.
+	t.Logf("plain git status with the forged graph: %q", plainStatus(t, d))
+	if r := verdict(t, d); r.Clean() {
+		t.Errorf("Check = %+v: clean although HEAD's real tree holds sub/f = \"7\"", r)
+	}
+}
+
+// A clean filter from .git/config and .git/info/attributes is code: it must
+// not run during Check (it ran inside `git status`), and the file it would
+// have restored stays as found, so the tree reads dirty.
+func TestCleanFilterIsNeverRun(t *testing.T) {
+	d := secRepo(t)
+	marker := filepath.Join(d, ".git", "FILTER-RAN")
+	git(t, d, "config", "filter.x.clean", "cat >/dev/null; touch .git/FILTER-RAN; printf 1")
+	if err := os.WriteFile(filepath.Join(d, ".git", "info", "attributes"), []byte("sub/f filter=x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	write(t, d, "sub/f", "2")
+	r := verdict(t, d)
+	if _, err := os.Stat(marker); err == nil {
+		t.Error("the clean filter ran inside Check")
+	}
+	if r.Clean() {
+		t.Errorf("Check = %+v: clean although sub/f was edited", r)
+	}
+	if b, _ := os.ReadFile(filepath.Join(d, "sub", "f")); string(b) != "2" {
+		t.Errorf("sub/f = %q: Check changed the worktree", b)
+	}
+}
+
+// Check runs no `git status`: it applies clean filters.
+func TestCheckNeverRunsGitStatus(t *testing.T) {
+	d := t.TempDir()
+	run := func(args ...string) (string, int, error) {
+		if args[0] == "status" || args[0] == "diff" || args[0] == "diff-files" || args[0] == "diff-index" {
+			t.Errorf("Check ran git %s", args[0])
+		}
+		return fake(d, nil, answer{}, answer{}, answer{})(args...)
+	}
+	if _, err := Check(d, run); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Every git call carries core.commitGraph=false.
+func TestConfigArgsIgnoreTheCommitGraph(t *testing.T) {
+	c := Command(t.TempDir(), "rev-parse")
+	if !strings.Contains(strings.Join(c.Args, " "), "-c core.commitGraph=false") {
+		t.Errorf("git args %q lack core.commitGraph=false", c.Args)
+	}
 }
 
 // refs/replace must not change what HEAD is: after `git replace A B` a plain
@@ -289,7 +444,7 @@ func TestManyPathsAreBatched(t *testing.T) {
 	git(t, d, "commit", "-q", "-m", "many")
 	cleanWant(t, d, true, "many files")
 	write(t, d, name(n-1), "y")
-	ls := git(t, d, "ls-files", "-s", "-z")
+	ls := git(t, d, "ls-tree", "-r", "-z", "--full-tree", "HEAD")
 	mod, err := ContentModified(d, func(args ...string) (string, int, error) { return Run(d, args...) }, ls)
 	if err != nil || len(mod) != 1 || mod[0] != name(n-1) {
 		t.Errorf("ContentModified = %q, %v; want just %q", mod, err, name(n-1))
@@ -342,11 +497,11 @@ func TestContentModifiedRefusals(t *testing.T) {
 	}{
 		"bad record":      {"H a\x00", never, 0, "unreadable"},
 		"short fields":    {"100644 " + sha1id + "\ta\x00", never, 0, "unreadable"},
-		"odd id length":   {"120000 " + strings.Repeat("0", 41) + " 0\tl\x00", never, 0, "neither SHA-1"},
-		"too many":        {"100644 " + sha1id + " 0\ta\x00100644 " + sha1id + " 0\ta\x00", never, 1, "more than"},
-		"hash fails":      {"100644 " + sha1id + " 0\ta\x00", func(...string) (string, int, error) { return "", 128, nil }, 0, "exited 128"},
-		"hash short":      {"100644 " + sha1id + " 0\ta\x00", func(...string) (string, int, error) { return "a\nb\n", 0, nil }, 0, "answered"},
-		"hash cannot run": {"100644 " + sha1id + " 0\ta\x00", func(...string) (string, int, error) { return "", 0, errors.New("boom") }, 0, "boom"},
+		"odd id length":   {"120000 blob " + strings.Repeat("0", 41) + "\tl\x00", never, 0, "neither SHA-1"},
+		"too many":        {"100644 blob " + sha1id + "\ta\x00100644 blob " + sha1id + "\ta\x00", never, 1, "more than"},
+		"hash fails":      {"100644 blob " + sha1id + "\ta\x00", func(...string) (string, int, error) { return "", 128, nil }, 0, "exited 128"},
+		"hash short":      {"100644 blob " + sha1id + "\ta\x00", func(...string) (string, int, error) { return "a\nb\n", 0, nil }, 0, "answered"},
+		"hash cannot run": {"100644 blob " + sha1id + "\ta\x00", func(...string) (string, int, error) { return "", 0, errors.New("boom") }, 0, "boom"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if tc.max > 0 {
@@ -364,12 +519,27 @@ func TestContentModifiedRefusals(t *testing.T) {
 			}
 		})
 	}
-	t.Run("unmerged", func(t *testing.T) {
-		mod, err := ContentModified(d, never, "100644 "+sha1id+" 2\ta\x00")
-		if err != nil || len(mod) != 1 {
-			t.Errorf("= %q, %v; want the unmerged path", mod, err)
+}
+
+// The index must be HEAD's tree entry for entry: an unmerged entry, a path on
+// one side only, another mode or another object id all differ.
+func TestIndexDiffers(t *testing.T) {
+	a := Entry{Mode: "100644", OID: zeroID, Stage: "0", Path: "a"}
+	for name, tc := range map[string]struct {
+		tree, stage []Entry
+		want        int
+	}{
+		"equal":      {[]Entry{a}, []Entry{a}, 0},
+		"unmerged":   {[]Entry{a}, []Entry{{Mode: "100644", OID: zeroID, Stage: "2", Path: "a"}}, 1},
+		"added":      {nil, []Entry{a}, 1},
+		"removed":    {[]Entry{a}, nil, 1},
+		"other oid":  {[]Entry{a}, []Entry{{Mode: "100644", OID: strings.Repeat("1", 40), Stage: "0", Path: "a"}}, 1},
+		"other mode": {[]Entry{a}, []Entry{{Mode: "100755", OID: zeroID, Stage: "0", Path: "a"}}, 1},
+	} {
+		if got := IndexDiffers(tc.tree, tc.stage); len(got) != tc.want {
+			t.Errorf("%s: IndexDiffers = %q; want %d path(s)", name, got, tc.want)
 		}
-	})
+	}
 }
 
 // A batch that fills up mid-scan is hashed at once, and its failure ends the
@@ -381,7 +551,7 @@ func TestContentModifiedFailureOfAFullBatchIsAnError(t *testing.T) {
 	for i := 0; ls.Len() < 2*maxBatchBytes; i++ {
 		name := strings.Repeat("n", 240) + strconv.Itoa(i)
 		write(t, d, name, "x")
-		ls.WriteString("100644 " + zero + " 0\t" + name + "\x00")
+		ls.WriteString("100644 blob " + zero + "\t" + name + "\x00")
 	}
 	calls := 0
 	run := func(args ...string) (string, int, error) {
