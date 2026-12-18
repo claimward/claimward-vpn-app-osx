@@ -126,6 +126,7 @@ func TestCheckFailuresAreErrors(t *testing.T) {
 	}{
 		"tree exit":   {fake(d, nil, bad, ok, ok), "git ls-tree exited 128"},
 		"tree run":    {fake(d, nil, boom, ok, ok), "git ls-tree: cannot run"},
+		"tree syntax": {fake(d, nil, answer{out: "garbage\x00"}, ok, ok), "unreadable ls-tree record"},
 		"ls exit":     {fake(d, nil, ok, bad, ok), "git ls-files -v exited 128"},
 		"ls run":      {fake(d, nil, ok, boom, ok), "git ls-files -v: cannot run"},
 		"others exit": {fake(d, nil, ok, ok, bad), "git ls-files --others exited 128"},
