@@ -12,7 +12,7 @@ require (
 	github.com/go-widgets/mvvmtk v0.16.0
 	github.com/go-widgets/painter v0.22.0
 	github.com/go-widgets/tabler-icons v0.2.0
-	github.com/go-widgets/toolkit v0.423.0
+	github.com/go-widgets/toolkit v0.437.0
 	github.com/go-widgets/tray v0.18.1
 )
 
@@ -22,7 +22,7 @@ require (
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/go-crdt/crdt v0.59.0 // indirect
 	github.com/go-freedesktop/x11 v0.3.0 // indirect
-	github.com/go-gfx/gfx v0.44.0 // indirect
+	github.com/go-gfx/gfx v0.45.0 // indirect
 	github.com/go-gfx/gpu2d v0.11.0 // indirect
 	github.com/go-gfx/vulkan v0.2.1 // indirect
 	github.com/go-gtk/gtk4 v0.16.0 // indirect
